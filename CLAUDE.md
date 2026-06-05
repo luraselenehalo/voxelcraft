@@ -1,0 +1,137 @@
+# คำสั่งสำหรับ Claude Code
+
+## บริบทโปรเจกต์
+อ่าน `PLAN.md` ก่อนเสมอ นี่คือเกม voxel 3D สไตล์ Minecraft (ชื่อ VoxelCraft)
+รันบน browser ด้วย Vite + TypeScript + Three.js
+สถานะปัจจุบัน: ทำ Phase 0–7 เสร็จในโค้ดเบสเดียว (single-player creative)
+Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (stretch)
+
+## ฟีเจอร์เพิ่มเติม (นอกเหนือ PLAN.md — โหมดสร้างล้วน ยังไม่มี survival)
+- บล็อกตกแต่งแบบ cross (หญ้าสูง/ดอกไม้): `renderType:'cross'` ใน `blocks/registry.ts`
+  → mesher แยก bucket "cutout" (alphaTest) ใน `mesh/Mesher.ts`
+- มอบสัตว์ฟาร์ม (หมู/วัว/แกะ/ไก่): `src/entities/` (Entity, Mob, MobModel, EntityManager)
+  ใช้ physics ร่วม `src/core/physics.ts` (moveAABB) และไฟ Lambert (`Engine.sun/hemi`)
+- UI หลัก: `src/ui/{MainMenu,PauseMenu,SettingsScreen,SkinScreen,Inventory}.ts` + `menu.css`
+  state machine (menu/playing + panel) อยู่ใน `main.ts`
+- ตั้งค่า + skin เก็บใน IndexedDB meta key `'settings'` (`core/Settings.ts`, `persistence/SaveManager.ts`)
+- skin แบบพรีเซ็ต + มือบุคคลที่หนึ่ง: `src/player/{Skins,PlayerModel}.ts` + viewmodel pass ใน `Engine`
+- อัพโหลดสกิน Minecraft 64×64: `PlayerModel.buildTexturedPlayerModel/buildTexturedArm` (UV แบบ MC),
+  เก็บ dataURL ที่ `settings.customSkin` (skinId === 'custom'), อัพผ่าน `SkinScreen`
+  - เรนเดอร์ 2 เลเยอร์: base + overlay (หมวก/แจ็กเก็ต/แขนเสื้อ/ขากางเกง) — overlay เป็นกล่องใหญ่กว่า ~1px ใช้ alphaTest
+  - โมเดล Classic(แขน 4px)/Slim(แขน 3px) = `settings.slim` ปุ่มสลับใน `SkinScreen` (layout 64×64 modern: แขน/ขาซ้ายแยก region)
+- มือถือ item ที่เลือกอยู่: `src/player/HeldItem.ts` (cube/cross texture จาก atlas) ผูกกับ swingPivot
+- วิ่งด้วยดับเบิล W: edge-detect ใน `Controller` (นอกจาก Ctrl)
+- ท้องฟ้า: `src/core/Sky.ts` (เมฆเลื่อน + ดวงอาทิตย์/จันทร์ + ดาว) materials `fog:false`, ตามกล้อง
+- บล็อกให้แสง "Candle": `renderType:'cross' + emissive` → mesher bucket ที่ 4 (emissive, ไม่โดน tint กลางวัน/คืน)
+  + `src/core/CandleLights.ts` (pool PointLight สแกนหาเทียนใกล้ตัว ส่อง "มอบ/มือ" เท่านั้น —
+  terrain สว่างจาก baked block light แล้ว ไม่ใช้ uniform เทียนอีก)
+- บล็อกเปล่งแสงมี `light?:number` (0..15) ใน `blocks/registry.ts` → ตาราง `emission` (Candle 13, Glowstone 15)
+  ใช้ seed baked block-light flood fill
+- กระเป๋าแบบ carry-on-cursor: `src/ui/Inventory.ts` (คลิกหยิบ→ติดเมาส์, คลิกช่องล่าง=วาง, คลิกที่อื่น=ยกเลิก)
+- แชท + คำสั่ง creative: `src/ui/Chat.ts` (เปิดด้วย T/Enter), `Input.setTextCapture` กันคีย์เกมตอนพิมพ์
+  คำสั่ง: /time /tp /give /rd /freeze /clear /help
+- mesher มี 4 bucket แล้ว: opaque / transparent (น้ำ,กระจก) / cutout (พืช) / emissive (เทียน)
+- อนิเมชันบล็อกแตก: `src/core/Particles.ts` (เศษบล็อกเล็กๆ จาก atlas tile กระเด็น+ตก+หด) เรียกใน `tryBreak`
+- **ระบบแสงแบบ Minecraft (baked voxel lighting)** — flood-fill 2 ช่อง เก็บใน `Chunk.skyLight/blockLight` (Uint8 0..15):
+  - engine: `src/world/Lighting.ts` (incremental). sky = seed 15 จากบนลงล่างจนเจอบล็อกทึบ + กฎ "ลงตรงๆ คง 15",
+    block = seed จาก `emission` แล้ว BFS -1/บล็อก. generate→`seedColumn` (มี seam inflow), edit→`onBlockChanged`
+    (remove-light + re-add), drain ทีละเฟรมด้วย budget ใน `ChunkManager.update`, คืน chunk ที่เปลี่ยน→mark dirty
+  - mesher bake แสงลง vertex `color` = (r=ambient[faceShade·AO], g=skyLevel, b=blockLevel) ส่ง padded sky/block 18³ + flag `smooth` เข้า worker
+  - shader `src/world/terrainLight.ts`: `uSkyColor`(=atmo.tint กลางวัน/คืน), `uBlockColor`(อุ่น), `uMinLight`(floor)
+    → `max(uSkyColor·sky, uBlockColor·block)` × ambient. **แทนที่ candle per-pixel hack เดิมทั้งหมด** (uDayTint/uCandle เลิกใช้)
+  - **เงาดวงอาทิตย์ (Fancy เท่านั้น):** DirectionalLight shadow map (`Engine.setSunShadows/updateSun`, ortho ตามผู้เล่น)
+    sample เองใน shader (PCF 3×3 + `vc_unpackDepth`) ลดเฉพาะเทอม sky. opaque/cutout mesh ตั้ง `castShadow`
+- **god rays / sun shafts (Fancy เท่านั้น):** `src/core/GodRays.ts` — post pass: render scene→RT แล้ว full-screen
+  radial blur จากตำแหน่งดวงอาทิตย์บนจอ (luminance > threshold = แหล่งแสง, terrain บัง) บวกกลับเข้าภาพ. `Engine`
+  ถือ `GodRays` + `curSunDir` (เซตใน `updateSun`), `frame()` ให้ `godRays.render(...)` คุม render เอง (คืน false =
+  เรนเดอร์ปกติ เมื่อดวงอาทิตย์อยู่หลังกล้อง/ใต้ขอบฟ้า/Fast). `engine.setGodRays(fancy)` ใน applySettings. RT resize ตาม resolution/หน้าจอ
+- **โหมดภาพ Fancy/Fast** (`settings.fancy`, selector ใน `SettingsScreen`): Fast = flat lighting (มอบ smooth ใน mesher),
+  ปิดเงา (`uSunShadowStrength=0`) + god rays, cap render distance (≤6) + resolution (≤0.85), `Sky.setSimple` (ไม่มีเมฆ/ดาว).
+  สลับโหมด smooth↔flat = re-mesh ทุก chunk (`ChunkManager.setSmoothLighting`)
+- ประสิทธิภาพ: `settings.resolution` (pixel ratio 0.5–2, ดีฟอลต์ 1.0) → `Engine.setResolution`
+  + render distance ปรับได้ (2–16) เป็น lever หลักของ FPS บนเครื่องอ่อน
+- **Adaptive performance (ลื่น + เข้ากับเครื่อง):**
+  - `settings.autoPerformance` (ดีฟอลต์ on): dynamic resolution ใน `Engine.tickAutoResolution` —
+    EMA ของ FPS, ปรับ pixel ratio ทีละ 0.1 ทุก ~0.5s ระหว่าง 0.5 ถึง "เพดาน" (= ค่า resolution slider).
+    `setResolution`=เพดาน, `setAutoResolution`=เปิด/ปิด, HUD โชว์ `res %`
+  - first-run auto-detect: `src/core/DeviceProfile.ts` (cores/deviceMemory/GPU string/mobile) → เลือก preset
+    (fancy/renderDistance/resolution) ครั้งแรกเท่านั้น (`SaveManager.isFirstRun`), หลังจากนั้นค่าผู้เล่นชนะ
+  - time-budgeted streaming ใน `ChunkManager` (`GEN_BUDGET_MS`/`FRAME_BUDGET_MS` ด้วย `performance.now()`):
+    generate column + build mesh จนหมด budget ต่อเฟรม (อย่างน้อย 1) → ไม่มี spike ตอนสตรีม, ช้าก็โหลดน้อยลงเองไม่กระตุก
+  - **hot path การโหลด chunk (สำคัญ — เคยทำ FPS 200→10):** `Lighting.seedColumn` ต้องเข้าถึง typed array
+    ของ 8 sub-chunk **โดยตรง** (ดึง chunk ครั้งเดียวต่อ sub-chunk แล้ว index array) ห้ามวน `world.getBlock` หลักแสนครั้ง
+    (แต่ละครั้ง alloc string key `"cx,cy,cz"` + map lookup → ~40ms/column). + `World` มี 1-entry chunk cache
+    (`chunkAt`) ช่วย getBlock/light ทุก hot path. ผล: seedColumn 41ms→3.6ms, เฟรมตอนเดินเข้าพื้นที่ใหม่ ~106ms→20ms
+  - sun shadow map re-render เฉพาะตอนผู้เล่น/ดวงอาทิตย์ขยับพอ (`renderer.shadowMap.autoUpdate=false`,
+    threshold `SHADOW_MOVE_SQ`) → ยืนนิ่ง = เงาไม่เรนเดอร์ใหม่เลย. feed shader uniform เฉพาะเฟรมที่ `shadowUniformDirty`
+    (map กับ matrix sync กันเสมอ). PCF ใน shader ใช้ `textureLod(...,0.0)` กัน warning gradient-in-loop
+  - **⚠️ gotcha:** three.js gate การเรนเดอร์เงาที่ `renderer.shadowMap.needsUpdate` (ตัว manager) **ไม่ใช่** `light.shadow.needsUpdate`.
+    ถ้า `autoUpdate=false` ต้องตั้ง `renderer.shadowMap.needsUpdate=true` ใน `Engine.updateSun` ทุกเฟรมที่ขยับ ไม่งั้น shadow map ไม่ถูกเรนเดอร์เลย (เงาหายทั้งเกม)
+- มุมมองกล้อง (ปุ่ม B): วน first-person → third-back → third-front. ตัวละครในโลกใช้ `src/player/Avatar.ts`
+  (build จาก skin/slim เดียวกับมือ, แขน/ขา pivot ที่ไหล่/สะโพก แกว่งตอนเดิน). โมเดล builder ใน `PlayerModel`
+  คืน `userData.limbs/head`. raycast ทุบ/วางยิงจาก "ตา" (eye+lookDir) เสมอ ไม่ใช่ตำแหน่งกล้อง → ใช้ได้ทุกมุมมอง
+- Avatar animation (เตรียมไว้ทำ multiplayer): ลำตัวหันตามทิศมองแบบ lerp (frame-rate independent, `bodyYaw`),
+  หัวเป็น group แยกหมุนอิสระ (clamp ±1.2rad) + ก้มเงยตาม pitch, แขน/ขาแกว่ง amplitude สเกลตามความเร็ว (ease in/out)
+- overlay layer ของ skin: `OVERLAY_EXPAND` เล็ก (~0.045) + `FrontSide` (ไม่ใช่ DoubleSide) ให้แนบกับ base ไม่ลอย
+  หัว (base+hat) อยู่ใน head group เดียวกัน → หมวก/ผมหมุนตามหัว
+  วัสดุ overlay ตั้ง `polygonOffset` (factor -1, units -2) ดึงเข้าหากล้องนิดนึง กัน base/overlay z-fight (ใช้กับตัวบุคคลที่สาม)
+- **first-person viewmodel (แขน + item) = `depthTest:false` + `depthWrite:false` + renderOrder (แขน 1, item 2)**
+  → เป็นเทคนิคมาตรฐาน FPS hand: ปิด depth test ทำให้ viewmodel **เป็นไปไม่ได้ที่จะ z-fight/กระพริบ** กับโลกหรือกับตัวเอง
+  (อาการกระพริบเร็วๆ ตอนเดินคือ z-fighting; polygonOffset/แยก geometry ยังไม่พอเพราะใกล้กล้องมาก) — ดู `buildTexturedArm`/`buildFirstPersonArm`/`HeldItem`
+  FP arm ยังเป็นเลเยอร์เดียว (ไม่มี sleeve overlay) ด้วย. ตัวบุคคลที่สามยังมี depth ปกติ + overlay 2 ชั้น
+- หมายเหตุ: preview แบบ headless อาจ throttle requestAnimationFrame (เกมหยุดนิ่ง frame=0) ถ้าแท็บไม่ active — เป็นเรื่อง env ไม่ใช่บั๊กโค้ด
+
+## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
+สถานะ: **M0 + M1 + M2 + M3 เสร็จ** (refactor + lobby + arena + ซอมบี้/คอมแบต/เลือดฐาน) — M4+ (เวฟ/คำถาม/airdrop) ยังไม่ทำ
+- M3 ที่ทำแล้ว (ซอมบี้ + คอมแบต + ฐาน):
+  - `shared/physics.ts`: `moveAABB` รับ `BlockSource {getBlock}` (ไม่ใช่ World เต็ม) → server `ServerWorld` (มี `getBlock`) ใช้ได้
+  - `shared/gameRules.ts`: `ZOMBIE_SIM` (speed/hp/aggro/attackRange/maxAlive/spawnInterval) + `SWORD` (M3 ใช้จริง)
+  - server `ZombieAI.ts`: spawn ขอบสนาม (cap maxAlive, trickle), หาเป้า = ผู้เล่นใกล้สุดใน aggro (role player เท่านั้น — **host ถูกเมิน**) ไม่งั้นเล็งฐานกลาง, เดินด้วย `moveAABB` + auto-hop + knockback (kx/kz decay), melee ตามจังหวะ; `attack()` ตรวจระยะ+คืน hit/kill
+  - `Room`: tick ที่ `SERVER_TICK_HZ` (sim) broadcast snapshot ทุก `SNAPSHOT_EVERY` tick; `attack` intent → ตรวจ cooldown (`SWORD.cooldownSec`, **spam ไม่ช่วย**) + range; player HP + ตาย→respawn ทันที + ส่ง `correction`; base HP ลดเมื่อซอมบี้ถึงฐาน; snapshot มี zombies[] + hp จริง
+  - client: `net/RemoteZombies.ts` (โมเดลซอมบี้ box เขียว + interpolation + `pickTarget` สำหรับเล็ง), `NetClient` (zombies view, `findAttackTarget`/`sendAttack`, รับ snapshot hp ตัวเอง + `correction`→teleport), `ui/mp/BaseHPBar.ts` (แถบเลือดฐานบน + เลือดผู้เล่นล่าง), `main.ts` left-click: เล็งซอมบี้ในระยะ→`sendAttack` ไม่งั้น→ทุบบล็อก
+- โครงสร้าง: `src/shared/` (pure TS, ใช้ทั้ง client+server), `src/client/` (โค้ดเกมเดิมทั้งหมด), `src/server/` (Node host)
+  - ไฟล์เดิมที่ย้ายเข้า `shared/` (coords/physics/registry/Generator/Chunk/World) ทิ้ง **re-export shim** ไว้ที่เดิมใน client/ (`export * from '../../shared/x'`) → import เดิมไม่พัง
+- **กฎเหล็ก:** `shared/` และ `server/` **ห้าม import Three.js / DOM** เด็ดขาด (physics ใช้ `Vec3 {x,y,z}` interface; THREE.Vector3 structurally compatible)
+- **server-authoritative:** ทุก gameplay decision (ดาเมจ/รางวัล/ตาย/เวฟ/คำตอบ) ตัดสินที่ server แล้ว broadcast — client แค่แสดงผล + ส่ง intent
+- ตัวเลขเกมเพลย์ทุกตัวอยู่ใน `shared/gameRules.ts` ที่เดียว (HP/ดาเมจ/knockback/wave scaling/tick rate) ห้าม hardcode กระจาย
+- protocol อยู่ที่ `shared/protocol.ts` (discriminated union `{t}`), encode/decode JSON ที่เดียว
+- การแก้บล็อกฝั่ง client ยังต้องวิ่งผ่าน funnel เดิม (`World.setBlock`→`markDirty`→`notifyEdit`) ห้ามทางลัด
+- M1 ที่ทำแล้ว: `server/Room.ts` (ห้องเดียว/รหัส 4 หลัก/host=`?host=1` หรือ connection แรก/phase lobby→build),
+  `client/net/Connection.ts` (WS + reconnect), `client/ui/mp/{JoinScreen,LobbyScreen,HostLanding,MultiplayerFlow}.ts`
+  (HostLanding ใช้ `qrcode`), ปุ่ม Multiplayer ใน `MainMenu`, boot `?host=1`→HostLanding ใน `main.ts`
+- M2 ที่ทำแล้ว (arena + เห็นตัวกัน):
+  - `shared/arena.ts`: geometry สนามแบบ deterministic (`arenaBlockAt`/`arenaSpawn`/`ARENA` 128×128, กำแพง bedrock, ฐานกลาง+glowstone) — client+server สร้างตรงกันเป๊ะ
+  - `Generator.setArena(true)` → `generateArenaColumn` (ใช้ arenaBlockAt), `ChunkManager`: `reset()`/`setArena(half)`/`ensureArenaLoaded()` (โหลดทั้งสนามตอนเข้า ไม่ stream), `Lighting.clear()`
+  - server: `ServerWorld.ts` (edits map + validate break/place + `allEdits()` replay), `Room` snapshot loop 12Hz (`SNAPSHOT_HZ`) + move handler + `timeOfDay` + block sync
+  - client: `net/RemotePlayers.ts` (Avatar ต่อผู้เล่น + interpolation ~100ms จาก snapshot, สกินจาก lobby roster), `net/NetClient.ts` (setup arena, ส่ง `move` 20Hz, apply `blockSet` ผ่าน funnel เดิม, chat, รับ timeOfDay)
+  - `main.ts`: `let net`; ตอน host start → `startMultiplayer` (เคลียร์ม็อบ SP, ตั้ง net, เข้า playing). ในลูป/ทุบ-วาง/chat มี branch `if (net)` (ส่ง intent ไป server, ใช้ server time, ปิด entities/candle/save ฝั่ง SP)
+  - **กฎ M2:** ทุบ/วางฝั่ง client = ส่ง `break`/`place` intent เท่านั้น (ไม่ apply เอง) → server echo `blockSet` → apply ผ่าน funnel เดิมให้ทุกคนตรงกัน. local player ใช้ Avatar เดิม, remote ใช้ Avatar คนละตัว
+- รัน: `npm run server` (เสิร์ฟ `dist/` + WS ที่ :8888) หรือ `npm run dev:mp` (build แล้ว serve). อาจารย์เปิด `:8888/?host=1`
+- build: `tsc --noEmit && tsc -p tsconfig.server.json && vite build` (server มี tsconfig แยก, `exclude src/server` ใน tsconfig หลัก)
+
+## กฎการทำงาน
+- ทำทีละเฟสตาม `PLAN.md` ห้ามข้ามเฟส
+- หลังแก้โค้ดทุกครั้งต้องรัน `npm run build` ให้ผ่าน (ไม่มี TS error)
+- คุณ (Claude) มองภาพที่เรนเดอร์ไม่เห็น เมื่อจบเฟสให้สรุป "เกณฑ์ผ่าน"
+  ของเฟสนั้น แล้วบอกผู้ใช้ให้เปิด localhost เช็คด้วยตา
+- ห้ามสร้าง mesh แยกต่อบล็อก — ใช้ face culling เท่านั้น (ดู `src/mesh/Mesher.ts`)
+- meshing ต้องอยู่ใน Web Worker (`src/mesh/mesher.worker.ts`)
+
+## โครงสร้าง
+ดู section 3 ใน `PLAN.md` ห้ามวางไฟล์ผิดโฟลเดอร์
+
+## Code style
+- TypeScript strict mode, ไม่มี `any` ที่ไม่จำเป็น
+- ฟังก์ชันแปลงพิกัด world/chunk/local อยู่ที่เดียว: `src/world/coords.ts` (อย่าเขียนซ้ำ)
+
+## หมายเหตุการตัดสินใจที่ต่างจาก PLAN เล็กน้อย
+- ใช้ Web Worker แบบ native (`new Worker(new URL(...))`) แทน Comlink
+  → ลด dependency, ส่ง geometry กลับเป็น transferable ArrayBuffer ตามสเปก
+- chunk เก็บแบบ 16×16×16 keyed `"cx,cy,cz"` แต่ generate ทีละ "คอลัมน์"
+  (8 sub-chunks พร้อมกัน) เพื่อให้ภูเขา/ต้นไม้/น้ำ ต่อเนื่องข้ามขอบ chunk
+- texture เป็น procedural atlas (วาดด้วย canvas) ไม่ต้องมีไฟล์ภาพภายนอก
+
+## คำสั่ง
+- `npm run dev`     → dev server (เปิด URL ที่ขึ้นมา)
+- `npm run build`   → type-check + production build
+- `npm run preview` → ดู production build

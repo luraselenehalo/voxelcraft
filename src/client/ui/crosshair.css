@@ -1,0 +1,129 @@
+#crosshair {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 10;
+  opacity: 0.85;
+}
+#crosshair::before,
+#crosshair::after {
+  content: '';
+  position: absolute;
+  background: #fff;
+  mix-blend-mode: difference;
+}
+#crosshair::before {
+  left: 50%;
+  top: 0;
+  width: 2px;
+  height: 100%;
+  transform: translateX(-50%);
+}
+#crosshair::after {
+  top: 50%;
+  left: 0;
+  height: 2px;
+  width: 100%;
+  transform: translateY(-50%);
+}
+
+#debug {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  z-index: 10;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #eaffea;
+  text-shadow: 0 1px 2px #000, 0 0 2px #000;
+  pointer-events: none;
+  white-space: pre;
+}
+
+#hotbar {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 2px solid rgba(0, 0, 0, 0.5);
+  border-radius: 6px;
+  z-index: 10;
+  pointer-events: none;
+}
+.slot {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  background: rgba(120, 120, 120, 0.35);
+  border: 2px solid rgba(20, 20, 20, 0.6);
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.slot.active {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.5);
+}
+.slot canvas {
+  width: 34px;
+  height: 34px;
+  image-rendering: pixelated;
+}
+.slot .num {
+  position: absolute;
+  top: 1px;
+  left: 3px;
+  font-size: 10px;
+  color: #fff;
+  text-shadow: 0 1px 1px #000;
+}
+
+#overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 18, 28, 0.72);
+  backdrop-filter: blur(2px);
+  cursor: pointer;
+  text-align: center;
+  gap: 14px;
+}
+#overlay.hidden {
+  display: none;
+}
+#overlay h1 {
+  font-size: 40px;
+  letter-spacing: 2px;
+  color: #fff;
+  text-shadow: 0 3px 6px #000;
+}
+#overlay .play {
+  font-size: 18px;
+  padding: 10px 22px;
+  background: #5fa84a;
+  border-radius: 6px;
+  color: #fff;
+  box-shadow: 0 4px 0 #3c6f2f;
+}
+#overlay .controls {
+  font-size: 13px;
+  color: #cfe;
+  line-height: 1.7;
+  max-width: 460px;
+}
+#overlay .controls b {
+  color: #fff;
+}

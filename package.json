@@ -1,0 +1,29 @@
+{
+  "name": "voxelcraft",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && tsc -p tsconfig.server.json && vite build",
+    "preview": "vite preview",
+    "server": "tsx src/server/main.ts",
+    "dev:mp": "npm run build && tsx src/server/main.ts"
+  },
+  "dependencies": {
+    "idb": "^8.0.0",
+    "qrcode": "^1.5.4",
+    "simplex-noise": "^4.0.3",
+    "three": "^0.160.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/three": "^0.160.0",
+    "@types/ws": "^8.5.12",
+    "tsx": "^4.19.2",
+    "typescript": "^5.4.5",
+    "vite": "^5.4.10"
+  }
+}

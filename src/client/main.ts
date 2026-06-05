@@ -1,0 +1,742 @@
+import * as THREE from 'three';
+import './style.css';
+import './ui/crosshair.css';
+import './ui/menu.css';
+
+import { Engine } from './core/Engine';
+import { Input } from './core/Input';
+import { Audio } from './core/Audio';
+import { Atmosphere } from './core/Atmosphere';
+import { Sky } from './core/Sky';
+import { CandleLights } from './core/CandleLights';
+import { Particles } from './core/Particles';
+import { detectQuality } from './core/DeviceProfile';
+import type { Settings } from './core/Settings';
+
+import { World } from './world/World';
+import { Generator, SEA_LEVEL } from './world/Generator';
+import { ChunkManager } from './world/ChunkManager';
+import { WORLD_HEIGHT } from './world/coords';
+
+import { MesherPool } from './mesh/MesherPool';
+import { buildAtlas } from './mesh/TextureAtlas';
+
+import { Player, EYE_HEIGHT } from './player/Player';
+import { Controller } from './player/Controller';
+import { raycastVoxel, type RayHit } from './player/Raycaster';
+import { buildFirstPersonArm, buildTexturedArm, skinTextureFromDataURL } from './player/PlayerModel';
+import { buildHeldItem } from './player/HeldItem';
+import { Avatar } from './player/Avatar';
+import { EntityManager } from './entities/EntityManager';
+
+import { Block, BLOCKS, buildBlockTables, isSolid } from './blocks/registry';
+import { Hotbar } from './ui/Hotbar';
+import { DebugHUD } from './ui/DebugHUD';
+import { Inventory } from './ui/Inventory';
+import { MainMenu } from './ui/MainMenu';
+import { PauseMenu } from './ui/PauseMenu';
+import { SettingsScreen } from './ui/SettingsScreen';
+import { SkinScreen } from './ui/SkinScreen';
+import { Chat } from './ui/Chat';
+import { MultiplayerFlow } from './ui/mp/MultiplayerFlow';
+import { BaseHPBar } from './ui/mp/BaseHPBar';
+import { NetClient, type JoinInfo } from './net/NetClient';
+import type { Connection } from './net/Connection';
+import type { LobbyPlayer } from '../shared/protocol';
+import { BASE_HP, PLAYER_HP } from '../shared/gameRules';
+import { SaveManager } from './persistence/SaveManager';
+
+const REACH = 6;
+
+type Screen = 'menu' | 'playing';
+type Panel = 'none' | 'pause' | 'settings' | 'skins' | 'inventory';
+
+async function main(): Promise<void> {
+  const app = document.getElementById('app') as HTMLElement;
+
+  // --- persistence first (gives us the world seed + settings) ---
+  const save = new SaveManager();
+  await save.open();
+  // first launch: pick a graphics preset that fits this device (the player can
+  // still change everything in Settings; their choices persist from then on)
+  if (save.isFirstRun()) {
+    const q = detectQuality();
+    save.saveSettings({ fancy: q.fancy, renderDistance: q.renderDistance, resolution: q.resolution });
+  }
+  const settings = save.getSettings();
+
+  // --- core systems ---
+  const atlas = buildAtlas();
+  const engine = new Engine(app);
+  const input = new Input(engine.domElement);
+  const audio = new Audio();
+  const atmosphere = new Atmosphere();
+  const sky = new Sky(engine.scene);
+
+  const world = new World();
+  const generator = new Generator(save.getSeed());
+  const tables = buildBlockTables();
+  const pool = new MesherPool(tables, atlas.info);
+  const chunks = new ChunkManager(world, generator, pool, engine.scene, atlas, save, tables);
+
+  const player = new Player();
+  const controller = new Controller(player, world, input);
+  const entities = new EntityManager(engine.scene, world, generator, chunks);
+  const candleLights = new CandleLights(engine.scene, world);
+  const particles = new Particles(engine.scene, world, atlas);
+  const avatar = new Avatar(engine.scene); // third-person body
+
+  // --- pick a dry spawn near origin and pre-generate around it ---
+  const spawn = findSpawn(generator);
+  player.position.set(spawn.x, spawn.y, spawn.z);
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      chunks.ensureColumnNow(Math.floor(spawn.x / 16) + dx, Math.floor(spawn.z / 16) + dz);
+    }
+  }
+  chunks.settleInitialLight(); // fully light the spawn area before the first frame
+  entities.seedAround(player.position);
+
+  // --- block highlight box ---
+  const highlight = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(1.002, 1.002, 1.002)),
+    new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.5 }),
+  );
+  highlight.visible = false;
+  engine.scene.add(highlight);
+
+  // --- crosshair (shown only while playing) ---
+  const crosshair = document.createElement('div');
+  crosshair.id = 'crosshair';
+  crosshair.style.display = 'none';
+  app.appendChild(crosshair);
+
+  // --- first-person hand (viewmodel) ---
+  // handRoot: places the arm in the bottom-right corner, angled toward centre.
+  // swingPivot (child): rotated about the shoulder for the punch animation.
+  const HAND_BASE = new THREE.Vector3(0.7, -0.62, -1.0);
+  const handRoot = new THREE.Group();
+  handRoot.position.copy(HAND_BASE);
+  handRoot.rotation.set(-0.15, 0.2, 0.6);
+  handRoot.scale.setScalar(0.5);
+  const swingPivot = new THREE.Group();
+  handRoot.add(swingPivot);
+  let armObj: THREE.Object3D | null = null;
+  const rebuildHand = (): void => {
+    if (armObj) swingPivot.remove(armObj);
+    const s = save.getSettings();
+    if (s.skinId === 'custom' && s.customSkin) {
+      armObj = buildTexturedArm(skinTextureFromDataURL(s.customSkin), s.slim);
+    } else {
+      armObj = buildFirstPersonArm(s.skinId);
+    }
+    swingPivot.add(armObj);
+  };
+  rebuildHand();
+  avatar.rebuild(settings);
+  let viewMode = 0; // 0 first-person, 1 third-back, 2 third-front
+  // held item, gripped by the fist, swings with the arm
+  const heldPivot = new THREE.Group();
+  // sits clear above the fist (arm box tops out at y≈0.95) so the block never
+  // intersects the arm — no z-fighting / flicker while walking
+  heldPivot.position.set(0.0, 1.34, 0.18);
+  heldPivot.rotation.set(0.42, 0.62, 0.0);
+  heldPivot.scale.setScalar(0.4);
+  swingPivot.add(heldPivot);
+  let heldBlock = -1;
+  const refreshHeld = (): void => {
+    while (heldPivot.children.length) heldPivot.remove(heldPivot.children[0]!);
+    const m = buildHeldItem(atlas, player.selected);
+    if (m) heldPivot.add(m);
+  };
+  engine.setViewmodel(handRoot);
+  // single walk-bob: phase advances; amplitude EASES with speed (0 when idle → no
+  // idle/walk overlap, no abrupt switching).
+  let bobPhase = 0;
+  let bobAmp = 0;
+  let swingT = 0; // 0 = idle; runs 0→1 over one swing
+  const triggerSwing = (): void => {
+    if (swingT <= 0) swingT = 0.0001;
+  };
+
+  // --- HUD + hotbar ---
+  const hud = new DebugHUD(app);
+  hud.setVisible(false);
+  const hotbar = new Hotbar(
+    app,
+    settings.hotbar as Block[],
+    atlas,
+    (b) => (player.selected = b),
+    (slots) => save.saveSettings({ hotbar: slots }),
+  );
+  player.selected = hotbar.selected;
+
+  // --- settings application ---
+  // Fast mode caps the heavy levers (it doesn't overwrite the user's sliders).
+  const FAST_RD_CAP = 6;
+  const FAST_RES_CAP = 0.85;
+  const SUN_SHADOW_STRENGTH = 0.45;
+  let dayLength = settings.dayLengthSeconds;
+  const applyFog = (): void => {
+    const far = chunks.getRenderDistance() * 16 * 0.95;
+    engine.setFog(far * 0.5, far);
+  };
+  const applySettings = (s: Settings): void => {
+    const fancy = s.fancy;
+    // graphics quality
+    chunks.setSmoothLighting(fancy);
+    engine.setSunShadows(fancy);
+    chunks.terrainUniforms.uSunShadowStrength.value = fancy ? SUN_SHADOW_STRENGTH : 0;
+    engine.setGodRays(fancy); // screen-space sun shafts, Fancy only
+    sky.setSimple(!fancy);
+    // Fast caps render distance + resolution for FPS
+    chunks.setRenderDistance(fancy ? s.renderDistance : Math.min(s.renderDistance, FAST_RD_CAP));
+    engine.setResolution(fancy ? s.resolution : Math.min(s.resolution, FAST_RES_CAP));
+    engine.setAutoResolution(s.autoPerformance); // dynamic scaling toward smooth FPS
+    applyFog();
+    engine.setFov(s.fov);
+    controller.setSensitivity(s.mouseSensitivity);
+    controller.invertY = s.invertY;
+    audio.setVolume(s.volume);
+    dayLength = s.dayLengthSeconds;
+  };
+  const changeSettings = (partial: Partial<Settings>): void => applySettings(save.saveSettings(partial));
+  applySettings(settings);
+
+  // --- placeable blocks for the creative inventory ---
+  const PLACEABLE = (Object.values(Block).filter((v) => typeof v === 'number') as Block[]).filter(
+    (b) => b !== Block.Air && b !== Block.Bedrock,
+  );
+
+  // ---------------- screen / panel state machine ----------------
+  let screen: Screen = 'menu';
+  let panel: Panel = 'none';
+  let settingsReturn: 'menu' | 'pause' = 'menu';
+  let skinsReturn: 'menu' | 'pause' = 'menu';
+
+  const hideAllPanels = (): void => {
+    pauseMenu.hide();
+    settingsScreen.hide();
+    skinScreen.hide();
+    inventory.setOpen(false);
+  };
+
+  const enterPlay = (): void => {
+    mainMenu.hide();
+    hideAllPanels();
+    screen = 'playing';
+    panel = 'none';
+    hud.setVisible(true);
+    input.requestLock();
+    audio.resume();
+  };
+
+  const backToTitle = (): void => {
+    hideAllPanels();
+    panel = 'none';
+    screen = 'menu';
+    hud.setVisible(false);
+    mainMenu.show();
+  };
+
+  const resumeGame = (): void => {
+    pauseMenu.hide();
+    panel = 'none';
+    input.requestLock();
+  };
+
+  const openSettings = (from: 'menu' | 'pause'): void => {
+    settingsReturn = from;
+    if (from === 'menu') mainMenu.hide();
+    else pauseMenu.hide();
+    settingsScreen.show();
+    panel = 'settings';
+  };
+  const closeSettings = (): void => {
+    settingsScreen.hide();
+    if (settingsReturn === 'menu') {
+      mainMenu.show();
+      panel = 'none';
+    } else {
+      pauseMenu.show();
+      panel = 'pause';
+    }
+  };
+
+  const openSkins = (from: 'menu' | 'pause'): void => {
+    skinsReturn = from;
+    if (from === 'menu') mainMenu.hide();
+    else pauseMenu.hide();
+    skinScreen.show();
+    panel = 'skins';
+  };
+  const closeSkins = (): void => {
+    skinScreen.hide();
+    if (skinsReturn === 'menu') {
+      mainMenu.show();
+      panel = 'none';
+    } else {
+      pauseMenu.show();
+      panel = 'pause';
+    }
+  };
+
+  const toggleInventory = (): void => {
+    if (screen !== 'playing') return;
+    if (panel === 'inventory') {
+      inventory.setOpen(false);
+      panel = 'none';
+      input.requestLock();
+    } else if (panel === 'none') {
+      inventory.setOpen(true);
+      panel = 'inventory';
+      document.exitPointerLock();
+    }
+  };
+
+  // --- multiplayer co-op flow (Phase 8): lobby/join (M1) → arena world (M2) ---
+  const mp = new MultiplayerFlow(app, {
+    onExit: () => mainMenu.show(),
+    onStarted: (conn, _role, players, joinInfo) => startMultiplayer(conn, players, joinInfo),
+  });
+
+  // --- screens ---
+  const mainMenu = new MainMenu(app, atlas, {
+    onPlay: enterPlay,
+    onMultiplayer: () => {
+      mainMenu.hide();
+      mp.openJoin();
+    },
+    onSkins: () => openSkins('menu'),
+    onSettings: () => openSettings('menu'),
+    onNewWorld: () => {
+      void save.reset().then(() => location.reload());
+    },
+  });
+  const pauseMenu = new PauseMenu(app, {
+    onResume: resumeGame,
+    onSettings: () => openSettings('pause'),
+    onSkins: () => openSkins('pause'),
+    onQuit: backToTitle,
+  });
+  const settingsScreen = new SettingsScreen(app, settings, changeSettings, closeSettings);
+  const skinScreen = new SkinScreen(
+    app,
+    settings.skinId,
+    settings.customSkin,
+    settings.slim,
+    {
+      onSelectPreset: (id) => {
+        save.saveSettings({ skinId: id });
+        rebuildHand();
+        avatar.rebuild(save.getSettings());
+      },
+      onUpload: (dataURL) => {
+        save.saveSettings({ skinId: 'custom', customSkin: dataURL });
+        rebuildHand();
+        avatar.rebuild(save.getSettings());
+      },
+      onSlim: (slim) => {
+        save.saveSettings({ slim });
+        rebuildHand();
+        avatar.rebuild(save.getSettings());
+      },
+    },
+    closeSkins,
+  );
+  const inventory = new Inventory(app, atlas, hotbar, PLACEABLE);
+
+  // --- chat + creative commands ---
+  const blockByName = new Map<string, Block>();
+  for (const id of PLACEABLE) blockByName.set(BLOCKS[id].name.toLowerCase(), id);
+
+  const runCommand = (cmd: string, args: string[]): void => {
+    switch (cmd) {
+      case 'help':
+        chat.addMessage('Commands: /time <day|night|noon|0..1> /tp <x y z> /give <block> /rd <n> /freeze /clear');
+        break;
+      case 'time': {
+        const a = (args[0] ?? '').toLowerCase();
+        const named: Record<string, number> = { day: 0.5, noon: 0.5, night: 0.0, midnight: 0.0, sunrise: 0.25, sunset: 0.75 };
+        const v = a in named ? named[a]! : Number(a);
+        if (!Number.isNaN(v)) {
+          timeOfDay = ((v % 1) + 1) % 1;
+          chat.addMessage(`Time set to ${a || v}`);
+        } else chat.addMessage('Usage: /time <day|night|noon|sunrise|sunset|0..1>');
+        break;
+      }
+      case 'tp': {
+        const [x, y, z] = args.map(Number);
+        if ([x, y, z].every((n) => !Number.isNaN(n))) {
+          player.position.set(x!, y!, z!);
+          player.velocity.set(0, 0, 0);
+          chat.addMessage(`Teleported to ${x}, ${y}, ${z}`);
+        } else chat.addMessage('Usage: /tp <x> <y> <z>');
+        break;
+      }
+      case 'give': {
+        const name = args.join(' ').toLowerCase();
+        const block = blockByName.get(name);
+        if (block !== undefined) {
+          hotbar.setSlot(hotbar.activeIndex, block);
+          chat.addMessage(`Gave ${BLOCKS[block].name}`);
+        } else chat.addMessage(`No such block: "${name}"`);
+        break;
+      }
+      case 'rd': {
+        const n = Number(args[0]);
+        if (!Number.isNaN(n)) {
+          changeSettings({ renderDistance: n });
+          chat.addMessage(`Render distance: ${chunks.getRenderDistance()}`);
+        } else chat.addMessage('Usage: /rd <2..16>');
+        break;
+      }
+      case 'freeze':
+        timePaused = !timePaused;
+        chat.addMessage(`Day cycle ${timePaused ? 'frozen' : 'resumed'}`);
+        break;
+      case 'clear':
+        chat.clear();
+        break;
+      default:
+        chat.addMessage(`Unknown command: /${cmd}  (try /help)`);
+    }
+  };
+
+  const chat = new Chat(app, {
+    onSubmit: (text) => {
+      if (text.startsWith('/')) {
+        const parts = text.slice(1).trim().split(/\s+/);
+        runCommand((parts[0] ?? '').toLowerCase(), parts.slice(1));
+      } else if (net) {
+        net.sendChat(text); // server broadcasts to the whole room
+      } else {
+        chat.addMessage(`<Player> ${text}`);
+      }
+    },
+    onClose: () => input.setTextCapture(false),
+  });
+  chat.addMessage('Welcome to VoxelCraft! Press T to chat, /help for commands.');
+
+  // ---------------- gameplay actions ----------------
+  let currentHit: RayHit | null = null;
+  let timeOfDay = 0.3;
+  let timePaused = false;
+  let net: NetClient | null = null; // co-op session (null = single-player)
+  const baseHpBar = new BaseHPBar(app); // co-op base + player HP HUD
+
+  // Enter the co-op arena once the host starts (handed a live connection by MultiplayerFlow).
+  const startMultiplayer = (conn: Connection, players: LobbyPlayer[], joinInfo: JoinInfo | null): void => {
+    entities.clear(); // drop single-player mobs
+    net = new NetClient({
+      conn,
+      scene: engine.scene,
+      world,
+      chunks,
+      generator,
+      player,
+      chat: { addMessage: (t) => chat.addMessage(t) },
+      particles,
+      joinInfo,
+    });
+    net.setRoster(players);
+    baseHpBar.setVisible(true);
+    engine.setFog(80, 230); // fixed fog for the bounded arena
+    mainMenu.hide();
+    hideAllPanels();
+    screen = 'playing';
+    panel = 'none';
+    hud.setVisible(true);
+    input.requestLock();
+    audio.resume();
+  };
+  const dir = new THREE.Vector3(); // look direction (from the player's eye)
+  const eye = new THREE.Vector3();
+  const THIRD_DIST = 3.4;
+
+  const lookDir = (yaw: number, pitch: number, out: THREE.Vector3): THREE.Vector3 => {
+    const cp = Math.cos(pitch);
+    return out.set(-cp * Math.sin(yaw), Math.sin(pitch), -cp * Math.cos(yaw));
+  };
+
+  // pull the third-person camera in so it doesn't clip into terrain
+  const clampCamDist = (ox: number, oy: number, oz: number, maxDist: number): number => {
+    for (let d = 0.5; d < maxDist; d += 0.2) {
+      if (isSolid(world.getBlock(Math.floor(eye.x + ox * d), Math.floor(eye.y + oy * d), Math.floor(eye.z + oz * d)))) {
+        return Math.max(0.4, d - 0.25);
+      }
+    }
+    return maxDist;
+  };
+
+  const updateCamera = (): void => {
+    const cam = engine.camera;
+    if (viewMode === 0) {
+      player.applyToCamera(cam);
+      return;
+    }
+    cam.rotation.order = 'YXZ';
+    if (viewMode === 1) {
+      const dist = clampCamDist(-dir.x, -dir.y, -dir.z, THIRD_DIST);
+      cam.position.set(eye.x - dir.x * dist, eye.y - dir.y * dist, eye.z - dir.z * dist);
+      cam.rotation.set(player.pitch, player.yaw, 0);
+    } else {
+      const dist = clampCamDist(dir.x, dir.y, dir.z, THIRD_DIST);
+      cam.position.set(eye.x + dir.x * dist, eye.y + dir.y * dist, eye.z + dir.z * dist);
+      cam.rotation.set(-player.pitch, player.yaw + Math.PI, 0);
+    }
+  };
+
+  const playerIntersects = (bx: number, by: number, bz: number): boolean => {
+    const hw = player.halfWidth;
+    return (
+      player.position.x - hw < bx + 1 &&
+      player.position.x + hw > bx &&
+      player.position.y < by + 1 &&
+      player.position.y + player.height > by &&
+      player.position.z - hw < bz + 1 &&
+      player.position.z + hw > bz
+    );
+  };
+
+  const tryBreak = (): void => {
+    // co-op: a zombie in reach takes priority over breaking a block (melee)
+    if (net) {
+      const zid = net.findAttackTarget(eye, dir);
+      if (zid !== null) {
+        net.sendAttack(zid);
+        audio.break();
+        return;
+      }
+    }
+    if (!currentHit) return;
+    const { x, y, z } = currentHit;
+    const id = world.getBlock(x, y, z);
+    if (id === Block.Air || id === Block.Bedrock) return;
+    if (net) {
+      net.sendBreak(x, y, z); // server validates + echoes blockSet (applied for everyone)
+      audio.break();
+      return;
+    }
+    if (world.setBlock(x, y, z, Block.Air)) {
+      save.recordEdit(x, y, z, Block.Air);
+      chunks.markDirty(world.affectedChunks(x, y, z));
+      chunks.notifyEdit(x, y, z, id, Block.Air);
+      particles.burst(x, y, z, id);
+      audio.break();
+    }
+  };
+
+  const tryPlace = (): void => {
+    if (!currentHit) return;
+    const x = currentHit.x + currentHit.nx;
+    const y = currentHit.y + currentHit.ny;
+    const z = currentHit.z + currentHit.nz;
+    if (y < 0 || y >= WORLD_HEIGHT) return;
+    if (isSolid(world.getBlock(x, y, z))) return;
+    const block = hotbar.selected;
+    if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
+    if (net) {
+      net.sendPlace(x, y, z, block); // server validates + echoes blockSet
+      audio.place();
+      return;
+    }
+    const prev = world.getBlock(x, y, z);
+    if (world.setBlock(x, y, z, block)) {
+      save.recordEdit(x, y, z, block);
+      chunks.markDirty(world.affectedChunks(x, y, z));
+      chunks.notifyEdit(x, y, z, prev, block);
+      audio.place();
+    }
+  };
+
+  // ---------------- input wiring ----------------
+  input.onLockChange = (locked) => {
+    if (locked) {
+      hideAllPanels();
+      panel = 'none';
+    } else if (screen === 'playing' && panel === 'none') {
+      pauseMenu.show();
+      panel = 'pause';
+    }
+  };
+
+  input.onPointerDown = (button) => {
+    if (chat.isOpen) return; // typing — don't break/place
+    if (button === 0) tryBreak();
+    else if (button === 2) tryPlace();
+    if (button === 0 || button === 2) triggerSwing();
+  };
+
+  input.onWheel = (d) => hotbar.cycle(d);
+
+  input.onKeyDown = (code) => {
+    if (code === 'Escape') {
+      if (panel === 'inventory') toggleInventory();
+      else if (panel === 'settings') closeSettings();
+      else if (panel === 'skins') closeSkins();
+      else if (panel === 'pause') resumeGame();
+      return;
+    }
+    if (code === 'KeyE') {
+      toggleInventory();
+      return;
+    }
+    if (screen !== 'playing' || !input.locked) return;
+
+    if (code.startsWith('Digit')) {
+      const n = Number(code.slice(5));
+      if (n >= 1 && n <= 9) hotbar.setIndex(n - 1);
+    } else if (code === 'KeyF') {
+      player.flying = !player.flying;
+      player.velocity.set(0, 0, 0);
+    } else if (code === 'KeyB') {
+      viewMode = (viewMode + 1) % 3; // first → third-back → third-front
+    } else if (code === 'F3') {
+      hud.toggle();
+    } else if (code === 'KeyT' || code === 'Enter') {
+      if (panel === 'none') {
+        input.setTextCapture(true);
+        chat.openChat();
+      }
+    } else if (code === 'BracketLeft') {
+      changeSettings({ renderDistance: chunks.getRenderDistance() - 1 });
+    } else if (code === 'BracketRight') {
+      changeSettings({ renderDistance: chunks.getRenderDistance() + 1 });
+    }
+  };
+
+  if (import.meta.env.DEV) {
+    (window as unknown as { __voxel?: unknown }).__voxel = {
+      player, engine, chunks, world, save, entities, handRoot, swingPivot, heldPivot, triggerSwing, particles,
+      setView: (m: number) => { viewMode = m; },
+    };
+  }
+
+  // Teacher opens the page with ?host=1 → straight to the host landing screen.
+  if (new URLSearchParams(location.search).get('host') === '1') {
+    mp.openHost();
+  } else {
+    mainMenu.show();
+  }
+
+  // ---------------- main loop ----------------
+  engine.start((dt) => {
+    const active = screen === 'playing' && input.locked && !chat.isOpen;
+
+    if (active) {
+      controller.update(dt);
+      if (!timePaused && !net) timeOfDay = (timeOfDay + dt / dayLength) % 1;
+    }
+
+    // player eye + look direction (drive camera, raycast and avatar from these)
+    eye.set(player.position.x, player.position.y + EYE_HEIGHT, player.position.z);
+    lookDir(player.yaw, player.pitch, dir);
+    updateCamera();
+    chunks.update(player.position);
+    engine.tickAutoResolution(dt); // dynamic resolution toward a smooth frame rate
+    if (net) {
+      net.update(dt); // send our position, drive remote players + zombies
+      timeOfDay = net.timeOfDay; // server owns the day/night cycle in co-op
+      baseHpBar.setBase(net.baseHp, BASE_HP);
+      baseHpBar.setPlayer(net.hp, PLAYER_HP);
+    } else {
+      entities.update(dt, player.position);
+      candleLights.update(dt, player.position);
+    }
+    particles.update(dt);
+
+    const speedSq = player.velocity.x * player.velocity.x + player.velocity.z * player.velocity.z;
+
+    // third-person body
+    avatar.setVisible(screen === 'playing' && viewMode !== 0);
+    avatar.update(dt, player.position, player.yaw, player.pitch, active ? Math.sqrt(speedSq) : 0, player.onGround);
+
+    // first-person hand: only in first-person view; idle sway, walk-bob, punch swing
+    handRoot.visible = screen === 'playing' && viewMode === 0;
+    if (player.selected !== heldBlock) {
+      heldBlock = player.selected;
+      refreshHeld();
+    }
+    // one bob: amplitude eases toward a speed-scaled target (0 = perfectly still
+    // when idle), phase tracks gait → no idle/walk overlap, no abrupt switching
+    const handSpeed = active && player.onGround ? Math.sqrt(speedSq) : 0;
+    const targetBob = Math.min(0.045, handSpeed * 0.008);
+    bobAmp += (targetBob - bobAmp) * (1 - Math.exp(-dt * 9));
+    bobPhase += dt * (1.6 + handSpeed * 1.1);
+    handRoot.position.x = HAND_BASE.x + Math.sin(bobPhase) * bobAmp;
+    handRoot.position.y = HAND_BASE.y + Math.sin(bobPhase * 2) * bobAmp * 0.55;
+    if (swingT > 0) {
+      swingT += dt / 0.26; // ~0.26s per swing
+      const s = Math.sin(Math.min(swingT, 1) * Math.PI); // 0→1→0 arc
+      swingPivot.rotation.x = -s * 0.95; // quick downward jab, stays in view
+      swingPivot.rotation.z = -s * 0.2;
+      if (swingT >= 1) swingT = 0;
+    } else {
+      const k = Math.min(1, dt * 12);
+      swingPivot.rotation.x += -swingPivot.rotation.x * k;
+      swingPivot.rotation.z += -swingPivot.rotation.z * k;
+    }
+
+    if (active) {
+      // raycast from the player's eye along the look dir (correct in every view mode)
+      currentHit = raycastVoxel(world, eye, dir, REACH);
+      highlight.visible = !!currentHit;
+      if (currentHit) highlight.position.set(currentHit.x + 0.5, currentHit.y + 0.5, currentHit.z + 0.5);
+    } else {
+      highlight.visible = false;
+      currentHit = null;
+    }
+    crosshair.style.display = active ? 'block' : 'none';
+
+    // atmosphere + lighting
+    const atmo = atmosphere.sample(timeOfDay);
+    engine.setSkyColor(atmo.sky);
+    // sky-light colour drives the baked sky term; block light stays warm/constant
+    const u = chunks.terrainUniforms;
+    u.uSkyColor.value.copy(atmo.tint);
+    engine.updateSun(atmo.sunDir, player.position);
+    engine.sun.intensity = atmo.sunIntensity;
+    engine.hemi.intensity = atmo.hemiIntensity;
+    // feed the sun shadow map into the terrain shader (Fancy only; strength 0 = Fast).
+    // matrix is only re-copied on frames the shadow map actually re-rendered, so
+    // the sampled map and its matrix always stay in sync.
+    if (u.uSunShadowStrength.value > 0) {
+      const map = engine.sunShadowMap;
+      if (map) u.uSunShadowMap.value = map;
+      if (engine.shadowUniformDirty) {
+        u.uSunShadowMatrix.value.copy(engine.sunShadowMatrix);
+        u.uSunShadowTexel.value = engine.sunShadowTexel;
+      }
+    }
+    sky.update(dt, timeOfDay, engine.camera.position, atmo.light);
+
+    hud.update({
+      dt,
+      player,
+      chunkCount: chunks.loadedChunkCount,
+      meshCount: chunks.meshCount,
+      renderDistance: chunks.getRenderDistance(),
+      resScale: engine.getRenderScale(),
+      hit: currentHit,
+      timeOfDay,
+      selectedName: hotbar.selectedName,
+    });
+  });
+}
+
+/** Spiral out from origin to find a column above sea level to spawn on. */
+function findSpawn(generator: Generator): { x: number; y: number; z: number } {
+  for (let r = 0; r <= 12; r++) {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const h = generator.heightAt(dx, dz);
+        if (h > SEA_LEVEL + 1) return { x: dx + 0.5, y: h + 2, z: dz + 0.5 };
+      }
+    }
+  }
+  return { x: 0.5, y: SEA_LEVEL + 2, z: 0.5 };
+}
+
+void main();
