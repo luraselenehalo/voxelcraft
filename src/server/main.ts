@@ -146,6 +146,29 @@ const HOST_URL = `http://localhost:${PORT}/?host=1`;
 const PACKAGED = !/[\\/]node(\.exe)?$/i.test(process.execPath);
 const AUTO_OPEN = (PACKAGED || process.argv.includes('--open')) && process.env.VOXEL_NO_OPEN !== '1';
 
+// A clear message instead of an unhandled crash when the port is taken (the #1 reason
+// a double-clicked launcher "flashes and closes": another host copy is still running).
+// The listen error surfaces on the WebSocketServer (it wraps `server`), so handle BOTH.
+let listenErrorShown = false;
+function onListenError(err: NodeJS.ErrnoException): void {
+  if (listenErrorShown) return;
+  listenErrorShown = true;
+  console.error('');
+  if (err.code === 'EADDRINUSE') {
+    console.error(`  ⚠  Port ${PORT} is already in use.`);
+    console.error('     Another copy of VoxelCraft Host is probably still running.');
+    console.error('     Close that window (or whatever is using port 8888) and start again.');
+  } else if (err.code === 'EACCES') {
+    console.error(`  ⚠  Permission denied binding port ${PORT}. Try again, or allow it in the firewall.`);
+  } else {
+    console.error(`  ⚠  Could not start the server: ${err.message}`);
+  }
+  console.error('');
+  process.exit(1);
+}
+server.on('error', onListenError);
+wss.on('error', onListenError);
+
 server.listen(PORT, () => {
   console.log('');
   console.log('  ╔════════════════════════════════════════════════════╗');
