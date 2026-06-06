@@ -27,7 +27,14 @@ export class WaveBanner {
     parent.appendChild(this.root);
   }
 
-  update(phase: GamePhase, wave: number, phaseTimer: number, zombiesLeft: number): void {
+  update(
+    phase: GamePhase,
+    wave: number,
+    phaseTimer: number,
+    zombiesLeft: number,
+    skipVotes = 0,
+    skipNeeded = 0,
+  ): void {
     if (phase === 'lobby' || phase === 'ended') {
       this.setVisible(false);
       return;
@@ -37,8 +44,9 @@ export class WaveBanner {
     let sub = '';
     let mood = 'build';
     if (phase === 'build') {
-      title = `Wave ${wave} / ${MAX_WAVE} — get ready`;
-      sub = `Build your defences · ${clock(phaseTimer)}`;
+      title = `Prep — Wave ${wave} / ${MAX_WAVE} next`;
+      const skip = skipNeeded > 0 ? ` · Ready ${skipVotes}/${skipNeeded} (G)` : '';
+      sub = `Shop (B) · build · ${clock(phaseTimer)}${skip}`;
       mood = 'build';
     } else if (phase === 'wave') {
       title = `Wave ${wave} / ${MAX_WAVE}`;

@@ -26,6 +26,8 @@ export class Controller {
   sensitivity = DEFAULT_SENS;
   /** invert vertical look */
   invertY = false;
+  /** ground-walk speed multiplier (co-op "Swift Boots" power-up; 1 = normal) */
+  speedMultiplier = 1;
 
   // double-tap-W sprint
   private wWasDown = false;
@@ -94,7 +96,7 @@ export class Controller {
       if (input.isDown('ShiftLeft') || input.isDown('ShiftRight')) vy -= 1;
       p.velocity.y = vy * speed;
     } else {
-      const speed = WALK_SPEED * (sprint ? SPRINT_MULT : 1);
+      const speed = WALK_SPEED * (sprint ? SPRINT_MULT : 1) * this.speedMultiplier;
       p.velocity.x = this.wish.x * speed;
       p.velocity.z = this.wish.z * speed;
       p.velocity.y -= GRAVITY * dt;

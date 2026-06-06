@@ -21,9 +21,10 @@ import type {
   LobbyPlayer,
   PlayerInventory,
   ServerMessage,
+  ShopAction,
 } from '../../shared/protocol';
 import { ARENA_HALF, arenaSpawn } from '../../shared/arena';
-import { CLIENT_INPUT_HZ, PLAYER_HP, STARTING_LOADOUT, SWORD } from '../../shared/gameRules';
+import { CLIENT_INPUT_HZ, PLAYER_HP, cloneLoadout, activeWeaponStats, pickupRadiusFor } from '../../shared/gameRules';
 
 export interface JoinInfo {
   code: string;
@@ -39,7 +40,7 @@ export interface NetUI {
   onQuestion: (q: QuestionMsg, isTarget: boolean) => void;
   onQuestionResult: (r: QuestionResultMsg) => void;
   onGameOver: (stats: GameOverStats) => void;
-  onInventory: (inv: PlayerInventory) => void;
+  onInventory: (inv: PlayerInventory, coins: number) => void;
   onEvent: (kind: string, data: unknown) => void;
   onRoster: (players: LobbyPlayer[]) => void;
   onError: (reason: string) => void;
@@ -76,11 +77,15 @@ export class NetClient {
   phaseTimer = -1;
   zombiesLeft = 0;
   paused = false;
+  /** prep-phase unanimous-skip vote tally (from snapshot) */
+  skipVotes = 0;
+  skipNeeded = 0;
   /** local player's HP from the latest snapshot (for the HUD) */
   hp = PLAYER_HP;
   /** local player is dead → ghost spectator until the wave ends */
   ghost = false;
-  inv: PlayerInventory = { ...STARTING_LOADOUT };
+  inv: PlayerInventory = cloneLoadout();
+  coins = 0;
 
   /** this client's role (host = creative observer/builder; player = survival). */
   get role(): 'host' | 'player' {
@@ -146,7 +151,7 @@ export class NetClient {
     this.pickupCooldown -= dt;
     if (!this.ghost && this.pickupCooldown <= 0) {
       const p = this.d.player.position;
-      const id = this.dropsView.nearestPickup(p.x, p.y, p.z);
+      const id = this.dropsView.nearestPickup(p.x, p.y, p.z, pickupRadiusFor(this.inv));
       if (id !== null) {
         this.d.conn.send({ t: 'pickupDrop', dropId: id });
         this.pickupCooldown = 0.15;
@@ -158,9 +163,10 @@ export class NetClient {
     this.d.conn.send({ t: 'break', x, y, z });
   }
 
-  /** The zombie id the player is aiming at within sword reach (null = none). */
+  /** The zombie id the player is aiming at within the active weapon's reach (null = none). */
   findAttackTarget(eye: THREE.Vector3, dir: THREE.Vector3): number | null {
-    return this.zombiesView.pickTarget(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, SWORD.reach);
+    const reach = activeWeaponStats(this.inv).reach;
+    return this.zombiesView.pickTarget(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, reach);
   }
 
   sendAttack(targetId: number): void {
@@ -173,6 +179,16 @@ export class NetClient {
 
   sendUseItem(item: 'potion' | 'repairKit'): void {
     this.d.conn.send({ t: 'useItem', item });
+  }
+
+  /** Buy / upgrade / sell / drop / equip via the shop (server validates). */
+  sendShop(action: ShopAction): void {
+    this.d.conn.send({ t: 'shop', action });
+  }
+
+  /** Toggle this player's prep-phase "ready/skip" vote. */
+  sendVoteSkip(ready: boolean): void {
+    this.d.conn.send({ t: 'voteSkip', ready });
   }
 
   sendAnswer(questionId: number, choice: number): void {
@@ -210,6 +226,8 @@ export class NetClient {
         this.phase = msg.phase;
         this.phaseTimer = msg.phaseTimer;
         this.paused = msg.paused;
+        this.skipVotes = msg.skipVotes;
+        this.skipNeeded = msg.skipNeeded;
         this.zombiesLeft = msg.zombies.length;
         const me = msg.players.find((p) => p.id === this.d.conn.playerId);
         if (me) {
@@ -223,7 +241,8 @@ export class NetClient {
       }
       case 'inventory':
         this.inv = msg.inv;
-        this.d.ui.onInventory(msg.inv);
+        this.coins = msg.coins;
+        this.d.ui.onInventory(msg.inv, msg.coins);
         break;
       case 'question':
         this.d.ui.onQuestion(msg, msg.targetPlayerId === this.d.conn.playerId);

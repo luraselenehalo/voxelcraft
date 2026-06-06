@@ -47,10 +47,11 @@ import { InventoryHUD } from './ui/mp/InventoryHUD';
 import { QuestionOverlay } from './ui/mp/QuestionOverlay';
 import { GameOverScreen } from './ui/mp/GameOverScreen';
 import { HostPanel } from './ui/mp/HostPanel';
+import { ShopScreen } from './ui/mp/ShopScreen';
 import { NetClient, type JoinInfo, type NetUI } from './net/NetClient';
 import type { Connection } from './net/Connection';
 import type { LobbyPlayer } from '../shared/protocol';
-import { BASE_HP, PLAYER_HP, BARRICADE_BLOCK } from '../shared/gameRules';
+import { BASE_HP, BARRICADE_BLOCK, SPEED_PER_TIER, maxHpFor } from '../shared/gameRules';
 import { SaveManager } from './persistence/SaveManager';
 
 const REACH = 6;
@@ -444,7 +445,8 @@ async function main(): Promise<void> {
   let timeOfDay = 0.3;
   let timePaused = false;
   let net: NetClient | null = null; // co-op session (null = single-player)
-  let coopModal: 'none' | 'gameover' | 'hostpanel' = 'none'; // co-op overlay that grabs the cursor
+  let coopModal: 'none' | 'gameover' | 'hostpanel' | 'shop' = 'none'; // co-op overlay that grabs the cursor
+  let skipVoted = false; // local: this player's prep-phase ready/skip vote
   // between-wave quiz: the called-on player answers with number keys (stays pointer-locked)
   let questionActive = false;
   let questionIsTarget = false;
@@ -522,6 +524,28 @@ async function main(): Promise<void> {
     document.exitPointerLock();
   };
 
+  // shop (survival players, prep phase). Like the host panel it releases pointer lock.
+  const shopScreen = new ShopScreen(app, {
+    onAction: (a) => net?.sendShop(a),
+    onClose: () => closeShop(),
+  });
+  const closeShop = (): void => {
+    shopScreen.setVisible(false);
+    coopModal = 'none';
+    if (screen === 'playing' && !input.touch) input.requestLock();
+  };
+  const openShop = (): void => {
+    if (!net || net.role === 'host') return; // host is creative, no shop
+    coopModal = 'shop';
+    shopScreen.update(net.inv, net.coins);
+    shopScreen.setVisible(true);
+    document.exitPointerLock();
+  };
+  const toggleShop = (): void => {
+    if (coopModal === 'shop') closeShop();
+    else if (coopModal === 'none') openShop();
+  };
+
   // Enter the co-op arena once the host starts (handed a live connection by MultiplayerFlow).
   const startMultiplayer = (conn: Connection, players: LobbyPlayer[], joinInfo: JoinInfo | null): void => {
     if (net) net.dispose(); // defensive: never stack two live NetClients
@@ -546,6 +570,29 @@ async function main(): Promise<void> {
         case 'baseHit':
           showBaseAlert();
           break;
+        case 'blockBreak': {
+          // a zombie smashed a player-placed block — break FX + sound at that cell
+          const bd = (data ?? {}) as { x?: number; y?: number; z?: number };
+          if (typeof bd.x === 'number' && typeof bd.y === 'number' && typeof bd.z === 'number') {
+            particles.burst(bd.x, bd.y, bd.z, BARRICADE_BLOCK);
+            audio.break();
+          }
+          break;
+        }
+        case 'weaponDropped':
+          if (mine) chat.addMessage('📦 Dropped a weapon for a teammate to grab.');
+          break;
+        case 'shopDenied': {
+          const reason = (data as { reason?: string })?.reason;
+          chat.addMessage(
+            reason === 'slots-full'
+              ? '🛒 Weapon slots full — sell or drop one first.'
+              : reason === 'maxed'
+                ? '🛒 Already at max.'
+                : '🛒 Not enough coins.',
+          );
+          break;
+        }
         case 'buildStart':
           chat.addMessage(`— Wave ${d.wave ?? '?'}: build your defences! —`);
           break;
@@ -574,7 +621,11 @@ async function main(): Promise<void> {
     };
 
     const ui: NetUI = {
-      onInventory: (inv) => inventoryHud.setInventory(inv),
+      onInventory: (inv, coins) => {
+        inventoryHud.setInventory(inv, coins);
+        shopScreen.update(inv, coins);
+        if (controller) controller.speedMultiplier = 1 + inv.speedTier * SPEED_PER_TIER; // Swift Boots
+      },
       onQuestion: (q, isTarget) => {
         // the target answers with number keys and stays pointer-locked (robust: no
         // re-lock dance). Click handler is kept as a fallback when not locked.
@@ -612,6 +663,7 @@ async function main(): Promise<void> {
           qHideTimer = null;
         }
         questionOverlay.hide();
+        shopScreen.setVisible(false);
         coopModal = 'gameover';
         document.exitPointerLock();
         gameOverScreen.show(stats, () => location.reload());
@@ -644,6 +696,9 @@ async function main(): Promise<void> {
     questionActive = false;
     questionIsTarget = false;
     coopGhost = false;
+    skipVoted = false;
+    shopScreen.setVisible(false);
+    controller.speedMultiplier = 1;
     player.flying = false;
     player.noclip = false;
     baseHpBar.setVisible(true);
@@ -804,6 +859,7 @@ async function main(): Promise<void> {
   input.onKeyDown = (code) => {
     if (code === 'Escape') {
       if (coopModal === 'hostpanel') closeHostPanel();
+      else if (coopModal === 'shop') closeShop();
       else if (panel === 'inventory') toggleInventory();
       else if (panel === 'settings') closeSettings();
       else if (panel === 'skins') closeSkins();
@@ -818,6 +874,12 @@ async function main(): Promise<void> {
     if (code === 'KeyH' && net && net.role === 'host' && screen === 'playing') {
       if (coopModal === 'hostpanel') closeHostPanel();
       else if (coopModal === 'none') openHostPanel();
+      return;
+    }
+    // shop toggle (survival co-op). Handled before the lock gate so B can close it
+    // while the cursor is released, like the host panel.
+    if (code === 'KeyB' && net && net.role !== 'host' && screen === 'playing') {
+      toggleShop();
       return;
     }
     if (screen !== 'playing' || !input.locked) return;
@@ -852,8 +914,21 @@ async function main(): Promise<void> {
       if (net) net.sendUseItem('potion');
     } else if (code === 'KeyR') {
       if (net) net.sendUseItem('repairKit');
+    } else if (code === 'KeyG') {
+      // survival players vote to end the prep phase early (unanimous skip)
+      if (net && net.role !== 'host' && net.phase === 'build') {
+        skipVoted = !skipVoted;
+        net.sendVoteSkip(skipVoted);
+      }
+    } else if (code === 'KeyX') {
+      // survival players cycle their equipped weapon (slot 0 ↔ 1)
+      if (net && net.role !== 'host' && net.inv.weapons.length > 1) {
+        net.sendShop({ kind: 'setActiveWeapon', slot: (net.inv.activeWeapon + 1) % net.inv.weapons.length });
+      }
     } else if (code === 'KeyB') {
-      viewMode = (viewMode + 1) % 3; // first → third-back → third-front
+      // single-player + host (creative): cycle first → third-back → third-front.
+      // (survival players' B is intercepted above to open the shop.)
+      if (!net || net.role === 'host') viewMode = (viewMode + 1) % 3;
     } else if (code === 'F3') {
       hud.toggle();
     } else if (code === 'KeyT' || code === 'Enter') {
@@ -890,6 +965,15 @@ async function main(): Promise<void> {
           if (screen === 'playing' && panel === 'none' && coopModal === 'none') {
             pauseMenu.show();
             panel = 'pause';
+          }
+        },
+        onShop: () => {
+          if (net && net.role !== 'host') toggleShop();
+        },
+        onReady: () => {
+          if (net && net.role !== 'host' && net.phase === 'build') {
+            skipVoted = !skipVoted;
+            net.sendVoteSkip(skipVoted);
           }
         },
       })
@@ -946,8 +1030,13 @@ async function main(): Promise<void> {
       net.update(dt); // send our position, drive remote players + zombies + crates
       timeOfDay = net.timeOfDay; // server owns the day/night cycle in co-op
       baseHpBar.setBase(net.baseHp, BASE_HP);
-      baseHpBar.setPlayer(net.hp, PLAYER_HP);
-      waveBanner.update(net.phase, net.wave, net.phaseTimer, net.zombiesLeft);
+      baseHpBar.setPlayer(net.hp, maxHpFor(net.inv));
+      waveBanner.update(net.phase, net.wave, net.phaseTimer, net.zombiesLeft, net.skipVotes, net.skipNeeded);
+      if (net.phase !== 'build' && skipVoted) skipVoted = false; // votes reset when prep ends
+      if (touchControls) {
+        touchControls.setCoopMode(net.role !== 'host' && net.phase === 'build');
+        touchControls.setReadyLabel(`✅${net.skipVotes}/${net.skipNeeded}`);
+      }
       questionOverlay.tick(); // self-counts (works during the wave, where phaseTimer is -1)
       // death ⇄ respawn: become / stop being a free-flying ghost
       if (net.ghost !== coopGhost) {
@@ -955,6 +1044,7 @@ async function main(): Promise<void> {
         player.flying = coopGhost;
         player.noclip = coopGhost;
         if (coopGhost) player.velocity.set(0, 0, 0);
+        if (coopGhost && coopModal === 'shop') closeShop(); // can't shop while dead
         ghostBanner.classList.toggle('hidden', !coopGhost);
       }
       pausedOverlay.classList.toggle('hidden', !net.paused);

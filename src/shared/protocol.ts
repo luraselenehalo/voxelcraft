@@ -8,12 +8,30 @@ export type Difficulty = 'easy' | 'normal' | 'hard';
 /** The four airdrop / reward item kinds (M4). Also used as DropSnapshot.kind. */
 export type ItemKind = 'sword' | 'potion' | 'repairKit' | 'barricade';
 
-/** A player's survival loadout (server-authoritative; sent privately to its owner). */
+/** Melee weapon families sold in the shop (Pass 2). */
+export type WeaponType = 'sword' | 'axe' | 'spear';
+
+/** One owned weapon: a type at a tier (level 1..maxTier). */
+export interface WeaponInst {
+  type: WeaponType;
+  level: number;
+}
+
+/** Magic power-up kinds (Pass 2 shop). */
+export type PowerupKind = 'speed' | 'maxhp' | 'magnet';
+
+/** A player's survival loadout (server-authoritative; sent privately to its owner).
+ *  Coins are tracked separately (kept on death) and ride the `inventory` message. */
 export interface PlayerInventory {
-  swordLevel: number; // 1.. — scales melee damage / knockback
+  weapons: WeaponInst[]; // up to MAX_WEAPON_SLOTS
+  activeWeapon: number; // index into weapons (the one used to attack)
   potions: number; // heal own HP
   repairKits: number; // restore base HP
   barricades: number; // placeable defence blocks (each place consumes one)
+  armorTier: number; // 0 = none; higher = more incoming-damage reduction
+  speedTier: number; // 0 = none; client applies a move-speed multiplier
+  maxHpTier: number; // 0 = none; each tier raises the player's max HP
+  magnet: boolean; // coin magnet: larger airdrop pickup radius
 }
 
 export interface GameOverStats {
@@ -48,6 +66,7 @@ export interface PlayerSnapshot {
   anim: string;
   kills: number; // zombies slain (shown in the nametag stat row)
   qCorrect: number; // quiz questions answered correctly (nametag stat row)
+  coins: number; // earned currency (nametag 💰)
 }
 
 export interface ZombieSnapshot {
@@ -61,8 +80,21 @@ export interface ZombieSnapshot {
 export interface DropSnapshot {
   id: number;
   pos: [number, number, number];
-  kind: string;
+  kind: string; // ItemKind, or 'weapon' for a dropped weapon crate
+  wType?: WeaponType; // weapon crates only
+  wLevel?: number;
 }
+
+/** A shop purchase/sale (Pass 2). Server validates coins/phase/slots and applies. */
+export type ShopAction =
+  | { kind: 'buyWeapon'; weapon: WeaponType }
+  | { kind: 'upgradeWeapon'; slot: number }
+  | { kind: 'sellWeapon'; slot: number }
+  | { kind: 'dropWeapon'; slot: number }
+  | { kind: 'setActiveWeapon'; slot: number }
+  | { kind: 'buyArmor' }
+  | { kind: 'buyPowerup'; powerup: PowerupKind }
+  | { kind: 'buyConsumable'; item: 'potion' | 'repairKit' | 'barricade' };
 
 // ── Client → Server ──
 export type ClientMessage =
@@ -74,6 +106,8 @@ export type ClientMessage =
   | { t: 'answer'; questionId: number; choice: number }
   | { t: 'pickupDrop'; dropId: number }
   | { t: 'useItem'; item: 'potion' | 'repairKit' }
+  | { t: 'shop'; action: ShopAction }
+  | { t: 'voteSkip'; ready: boolean } // survival player toggles their prep-phase "ready/skip" vote
   | { t: 'chat'; text: string }
   | { t: 'ping'; ts: number }
   | { t: 'host:start' }
@@ -96,12 +130,14 @@ export type ServerMessage =
       baseHp: number;
       wave: number; // current round (1..MAX_WAVE; 0 in lobby)
       phase: GamePhase;
-      phaseTimer: number; // seconds left in build/question (-1 when not counting down)
+      phaseTimer: number; // seconds left in prep/question (-1 when not counting down)
       paused: boolean; // host paused the simulation
       timeOfDay: number;
+      skipVotes: number; // prep phase: connected survival players who voted to skip
+      skipNeeded: number; // prep phase: total connected survival players (unanimous skip)
     }
   | { t: 'blockSet'; x: number; y: number; z: number; id: number }
-  | { t: 'inventory'; inv: PlayerInventory } // private: sent to the owning player when it changes
+  | { t: 'inventory'; inv: PlayerInventory; coins: number } // private: sent to the owning player when it changes
   | { t: 'event'; kind: string; data?: unknown }
   | {
       t: 'question';

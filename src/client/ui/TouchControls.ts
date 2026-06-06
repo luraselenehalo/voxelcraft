@@ -10,6 +10,8 @@ export interface TouchCallbacks {
   onAttack: () => void;
   onPlace: () => void;
   onPause: () => void;
+  onShop?: () => void; // co-op survival: open the shop (prep phase)
+  onReady?: () => void; // co-op survival: toggle the skip/ready vote
 }
 
 const JOY_RADIUS = 60; // px the knob travels from centre
@@ -27,6 +29,8 @@ export class TouchControls {
   private readonly joyBase: HTMLDivElement;
   private readonly joyKnob: HTMLDivElement;
   private readonly jumpBtn: HTMLButtonElement;
+  private readonly shopBtn: HTMLButtonElement;
+  private readonly readyBtn: HTMLButtonElement;
   private readonly touches = new Map<number, ActiveTouch>();
   private joyId: number | null = null;
   private joyCx = 0;
@@ -69,8 +73,13 @@ export class TouchControls {
 
     const pauseBtn = this.button('tc-pause', '⏸', () => this.cb.onPause());
 
-    this.root.append(attackBtn, placeBtn, this.jumpBtn, pauseBtn);
+    // co-op survival extras (hidden unless setCoopMode(true)): shop + ready/skip vote
+    this.shopBtn = this.button('tc-shop coop-only', '🛒', () => this.cb.onShop?.());
+    this.readyBtn = this.button('tc-ready coop-only', '✅', () => this.cb.onReady?.());
+
+    this.root.append(attackBtn, placeBtn, this.jumpBtn, pauseBtn, this.shopBtn, this.readyBtn);
     parent.appendChild(this.root);
+    this.setCoopMode(false);
 
     // global touch handling for the joystick + look (buttons stop their own events)
     this.root.addEventListener('touchstart', this.onStart, { passive: false });
@@ -168,6 +177,17 @@ export class TouchControls {
     this.joyKnob.style.transform = 'translate(0,0)';
     this.input.moveX = 0;
     this.input.moveY = 0;
+  }
+
+  /** Show/hide the co-op-only buttons (shop + ready). */
+  setCoopMode(enabled: boolean): void {
+    this.shopBtn.classList.toggle('hidden', !enabled);
+    this.readyBtn.classList.toggle('hidden', !enabled);
+  }
+
+  /** Update the ready/skip button label, e.g. "✅3/5". */
+  setReadyLabel(text: string): void {
+    this.readyBtn.textContent = text;
   }
 
   setVisible(v: boolean): void {

@@ -6,7 +6,8 @@
 import { moveAABB, type AABBBody } from '../shared/physics';
 import type { ServerWorld } from './ServerWorld';
 import { ARENA, ARENA_HALF } from '../shared/arena';
-import { ZOMBIE, ZOMBIE_SIM } from '../shared/gameRules';
+import { ZOMBIE, ZOMBIE_SIM, ZOMBIE_STUCK_SEC, ZOMBIE_BLOCK_BREAK_SEC } from '../shared/gameRules';
+import { isSolid } from '../shared/registry';
 import type { ZombieSnapshot } from '../shared/protocol';
 
 interface Zombie extends AABBBody {
@@ -17,6 +18,10 @@ interface Zombie extends AABBBody {
   lastAttack: number;
   kx: number; // knockback velocity (decays)
   kz: number;
+  // anti-tower: when a zombie can't reach its player, it smashes the placed block in its way
+  stuckTime: number; // seconds it has been shoving fruitlessly toward a player
+  breakKey: string | null; // the placed cell it's currently chewing
+  breakProgress: number; // seconds spent on the current block
 }
 
 export interface ZTarget {
@@ -28,6 +33,7 @@ export interface ZTarget {
 
 const GRAVITY = 26;
 const HOP_SPEED = 8;
+const REACH_HEIGHT = 1.5; // max vertical gap a zombie can melee across; above this the target is "pillared"
 
 export class ZombieAI {
   private readonly zombies = new Map<number, Zombie>();
@@ -87,6 +93,9 @@ export class ZombieAI {
       lastAttack: 0,
       kx: 0,
       kz: 0,
+      stuckTime: 0,
+      breakKey: null,
+      breakProgress: 0,
     });
   }
 
@@ -100,6 +109,7 @@ export class ZombieAI {
     now: number,
     onPlayerHit: (playerId: string, dmg: number, fromX: number, fromZ: number) => void,
     onBaseHit: (dmg: number) => void,
+    onBreakBlock: (x: number, y: number, z: number) => void,
   ): void {
     // trickle the wave in, capped at maxAlive concurrent
     this.spawnTimer -= dt;
@@ -113,6 +123,7 @@ export class ZombieAI {
       // pick target: nearest player within aggro, else the base centre
       let tx = 0;
       let tz = 0;
+      let ty = z.position.y;
       let tpid: string | null = null;
       let best = ZOMBIE_SIM.aggroRange * ZOMBIE_SIM.aggroRange;
       for (const p of players) {
@@ -123,6 +134,7 @@ export class ZombieAI {
           best = d;
           tx = p.x;
           tz = p.z;
+          ty = p.y;
           tpid = p.id;
         }
       }
@@ -130,6 +142,7 @@ export class ZombieAI {
       const dx = tx - z.position.x;
       const dz = tz - z.position.z;
       const dist = Math.hypot(dx, dz) || 1;
+      const vertGap = ty - z.position.y; // how far above the zombie the target sits
       z.yaw = Math.atan2(-dx, -dz); // model faces -Z at yaw 0
 
       const reach = tpid === null ? ZOMBIE_SIM.baseAttackRange : ZOMBIE_SIM.attackRange;
@@ -147,15 +160,68 @@ export class ZombieAI {
       // auto-hop a 1-block ledge if it got stuck while wanting to move
       const moved = (z.position.x - bx) ** 2 + (z.position.z - bz) ** 2;
       const want = (z.velocity.x * dt) ** 2 + (z.velocity.z * dt) ** 2;
-      if (moving && z.onGround && moved < want * 0.25) z.velocity.y = HOP_SPEED;
+      const stuck = moving && z.onGround && moved < want * 0.25;
+      if (stuck) z.velocity.y = HOP_SPEED;
 
-      // melee
-      if (dist <= reach && now - z.lastAttack >= ZOMBIE.attackIntervalSec) {
+      // a player is only meleeable when reachable: close horizontally AND not perched
+      // out of reach overhead (a pillar). Otherwise the zombie is "blocked".
+      const inHitRange = dist <= reach && Math.abs(vertGap) <= REACH_HEIGHT;
+      const pillared = tpid !== null && dist <= reach && vertGap > REACH_HEIGHT; // can't hit them up there
+
+      // anti-tower: a zombie blocked from reaching its PLAYER (stuck against a wall, or
+      // the player pillared overhead) smashes the player-placed block in its way. Only
+      // placed blocks — never terrain or the base.
+      if (tpid !== null && (stuck || pillared)) {
+        z.stuckTime += dt;
+        if (z.stuckTime > ZOMBIE_STUCK_SEC) {
+          const b = this.findBreakBlock(z, tx, tz);
+          if (b) {
+            const key = `${b.x},${b.y},${b.z}`;
+            if (key !== z.breakKey) {
+              z.breakKey = key;
+              z.breakProgress = 0;
+            }
+            z.breakProgress += dt;
+            if (z.breakProgress >= ZOMBIE_BLOCK_BREAK_SEC) {
+              onBreakBlock(b.x, b.y, b.z);
+              z.breakKey = null;
+              z.breakProgress = 0;
+              z.stuckTime = 0;
+            }
+          } else {
+            z.breakKey = null;
+            z.breakProgress = 0;
+          }
+        }
+      } else {
+        z.stuckTime = 0;
+        z.breakKey = null;
+        z.breakProgress = 0;
+      }
+
+      // melee: the base any time it's in range; a player only when actually reachable
+      const canHit = tpid === null ? dist <= reach : inHitRange;
+      if (canHit && now - z.lastAttack >= ZOMBIE.attackIntervalSec) {
         z.lastAttack = now;
         if (tpid === null) onBaseHit(ZOMBIE.damageToBase);
         else onPlayerHit(tpid, ZOMBIE.damageToPlayer, z.position.x, z.position.z);
       }
     }
+  }
+
+  /** The nearest player-placed solid block the zombie should smash to reach (tx,tz).
+   *  Checks the cell just ahead (toward the target) at foot and chest height. */
+  private findBreakBlock(z: Zombie, tx: number, tz: number): { x: number; y: number; z: number } | null {
+    const dx = tx - z.position.x;
+    const dz = tz - z.position.z;
+    const d = Math.hypot(dx, dz) || 1;
+    const ax = Math.floor(z.position.x + (dx / d) * 0.7);
+    const az = Math.floor(z.position.z + (dz / d) * 0.7);
+    const feetY = Math.floor(z.position.y + 0.1);
+    for (const by of [feetY, feetY + 1]) {
+      if (isSolid(this.world.getBlock(ax, by, az)) && this.world.isPlaced(ax, by, az)) return { x: ax, y: by, z: az };
+    }
+    return null;
   }
 
   /** A player swung at `id` from (px,pz). Returns 'miss' | 'hit' | 'kill'. */

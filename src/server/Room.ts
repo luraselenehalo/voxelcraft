@@ -18,6 +18,7 @@ import {
   type PlayerSnapshot,
   type Role,
   type ServerMessage,
+  type ShopAction,
 } from '../shared/protocol';
 import { arenaSpawn, ARENA, ARENA_TOP } from '../shared/arena';
 import { isSolid } from '../shared/registry';
@@ -26,19 +27,33 @@ import {
   PLAYER_HP,
   SNAPSHOT_HZ,
   SERVER_TICK_HZ,
-  SWORD,
   ZOMBIE,
   BASE_ALERT_COOLDOWN_SEC,
-  BUILD_PHASE_SEC,
+  PREP_PHASE_SEC,
   MAX_WAVE,
   waveConfig,
-  swordStats,
-  STARTING_LOADOUT,
+  activeWeaponStats,
+  cloneLoadout,
+  maxHpFor,
+  pickupRadiusFor,
+  coinsForKill,
   POTION_HEAL,
   REPAIR_KIT_HP,
   BARRICADE_BLOCK,
+  BARRICADE_BUNDLE,
   grantItem,
+  addWeapon,
   cratesForTier,
+  MAX_WEAPON_SLOTS,
+  WEAPONS,
+  weaponBuyCost,
+  weaponUpgradeCost,
+  weaponSellRefund,
+  armorUpgradeCost,
+  armorReduction,
+  powerupCost,
+  MAXHP_PER_TIER,
+  SHOP_CONSUMABLES,
   QUESTION_DISCONNECT_SKIP_SEC,
   RECONNECT_GRACE_SEC,
   GHOST_BASE_REPAIR,
@@ -72,6 +87,8 @@ interface Client {
   hp: number;
   lastAttack: number;
   inv: PlayerInventory;
+  coins: number; // earned currency (kept on death; spent in the shop)
+  votedSkip: boolean; // prep phase: voted to skip to the next wave
   // death / ghost (M5)
   ghost: boolean; // hp 0 → spectating until the wave ends
   ghostQ: { qid: number; correct: number; deadline: number } | null; // active bonus question
@@ -191,7 +208,9 @@ export class Room {
       disconnectedAt: 0,
       x: spawn.x, y: spawn.y, z: spawn.z, yaw: 0, pitch: 0, anim: '',
       hp: PLAYER_HP, lastAttack: 0,
-      inv: { ...STARTING_LOADOUT },
+      inv: cloneLoadout(),
+      coins: 0,
+      votedSkip: false,
       ghost: false, ghostQ: null, ghostQNext: 0,
       groundY: spawn.y, airborneTime: 0,
       statQAsked: 0, statQCorrect: 0, statKills: 0, statDeaths: 0,
@@ -291,6 +310,7 @@ export class Room {
         c.name = sanitizeName(msg.name) || `Player ${this.seq}`;
         c.skin = typeof msg.skin === 'string' ? msg.skin : 'classic';
         c.joined = true;
+        if (this.phase === 'build') this.resetSkipVotes(); // a new voter joined → restart the tally
         this.broadcastLobby();
         if (this.phase !== 'lobby' && c.role === 'player') this.sendInventory(c);
         break;
@@ -310,17 +330,23 @@ export class Room {
       }
       case 'attack': {
         if (!c.joined || c.role === 'host' || this.phase !== 'wave' || c.hp <= 0) return;
-        if (this.elapsed - c.lastAttack < SWORD.cooldownSec) return; // anti-spam: gate the swing rate
+        const ws = activeWeaponStats(c.inv);
+        if (this.elapsed - c.lastAttack < ws.cooldownSec) return; // anti-spam: gate the swing rate
         c.lastAttack = this.elapsed;
-        const s = swordStats(c.inv.swordLevel);
-        const res = this.zombies.attack(msg.targetId, c.x, c.z, s.damage, s.knockback, SWORD.reach);
-        if (res === 'kill') c.statKills++;
+        const res = this.zombies.attack(msg.targetId, c.x, c.z, ws.damage, ws.knockback, ws.reach);
+        if (res === 'kill') {
+          c.statKills++;
+          c.coins += coinsForKill(this.wave); // bounty scales with the wave
+          this.sendInventory(c); // coins changed
+        }
         if (res !== 'miss') this.broadcast({ t: 'event', kind: res, data: { id: msg.targetId, by: c.id } });
         break;
       }
       case 'break': {
         if (!c.joined || c.ghost || !this.inGame()) return; // ghosts can't interact
-        const set = this.world.tryBreak(msg.x, msg.y, msg.z);
+        // survival players may only break blocks players placed this match (never terrain);
+        // the host (creative) can break anything breakable.
+        const set = this.world.tryBreak(msg.x, msg.y, msg.z, c.role !== 'host');
         if (set) this.broadcast({ t: 'blockSet', ...set });
         break;
       }
@@ -351,12 +377,26 @@ export class Room {
       }
       case 'pickupDrop': {
         if (!c.joined || c.role === 'host' || c.ghost) return;
-        const kind = this.drops.collect(msg.dropId, c.x, c.y, c.z);
-        if (kind) {
-          grantItem(c.inv, kind);
+        // weapon crates only grab if there's a free slot; everything else always collects
+        const got = this.drops.collect(msg.dropId, c.x, c.y, c.z, pickupRadiusFor(c.inv), (contents) =>
+          contents.kind === 'weapon' ? c.inv.weapons.length < MAX_WEAPON_SLOTS : true,
+        );
+        if (got) {
+          if (got.kind === 'weapon' && got.weapon) addWeapon(c.inv, got.weapon);
+          else if (got.kind !== 'weapon') grantItem(c.inv, got.kind);
           this.sendInventory(c);
-          this.broadcast({ t: 'event', kind: 'pickup', data: { dropId: msg.dropId, by: c.id, item: kind } });
+          this.broadcast({ t: 'event', kind: 'pickup', data: { dropId: msg.dropId, by: c.id, item: got.kind } });
         }
+        break;
+      }
+      case 'shop':
+        this.handleShop(c, msg.action);
+        break;
+      case 'voteSkip': {
+        // survival players vote to end the prep phase early (unanimous = skip)
+        if (!c.joined || c.role === 'host' || this.phase !== 'build') return;
+        c.votedSkip = !!msg.ready;
+        this.checkSkipVote();
         break;
       }
       case 'chat': {
@@ -425,7 +465,9 @@ export class Room {
     this.wave = 1;
     for (const c of this.clients.values()) {
       c.hp = PLAYER_HP;
-      c.inv = { ...STARTING_LOADOUT };
+      c.inv = cloneLoadout();
+      c.coins = 0; // a brand-new game resets the economy
+      c.votedSkip = false;
       c.ghost = false; // a new game un-ghosts anyone who was dead when the last one ended
       c.ghostQ = null;
       c.ghostQNext = 0;
@@ -443,8 +485,33 @@ export class Room {
 
   private enterBuild(): void {
     this.phase = 'build';
-    this.phaseTimer = BUILD_PHASE_SEC;
+    this.phaseTimer = PREP_PHASE_SEC; // the long "prep" phase (shop + rebuild); skippable by vote
+    this.resetSkipVotes();
     this.broadcast({ t: 'event', kind: 'buildStart', data: { wave: this.wave } });
+  }
+
+  /** Clear everyone's prep-phase skip vote (each prep phase + when a new voter joins). */
+  private resetSkipVotes(): void {
+    for (const c of this.clients.values()) c.votedSkip = false;
+  }
+
+  /** Connected survival players who voted to skip, and how many there are in total. */
+  private skipTally(): { votes: number; needed: number } {
+    let votes = 0;
+    let needed = 0;
+    for (const c of this.clients.values()) {
+      if (!c.joined || !c.connected || c.role !== 'player') continue;
+      needed++;
+      if (c.votedSkip) votes++;
+    }
+    return { votes, needed };
+  }
+
+  /** If every connected survival player has voted to skip prep, start the wave. */
+  private checkSkipVote(): void {
+    if (this.phase !== 'build') return;
+    const { votes, needed } = this.skipTally();
+    if (needed >= 1 && votes >= needed) this.startWave(); // unanimous (host not counted)
   }
 
   private startWave(): void {
@@ -553,8 +620,8 @@ export class Room {
       if (!c.ghost) continue;
       c.ghost = false;
       c.ghostQ = null;
-      c.hp = PLAYER_HP;
-      c.inv = { ...STARTING_LOADOUT };
+      c.inv = cloneLoadout(); // death cost: lose all items/upgrades (coins are kept)
+      c.hp = maxHpFor(c.inv); // back to base max (the +maxHP power-up was just lost)
       const sp = arenaSpawn(Number(c.id.replace(/\D/g, '')) || 1);
       c.x = sp.x;
       c.y = sp.y;
@@ -685,9 +752,10 @@ export class Room {
 
   private useItem(c: Client, item: 'potion' | 'repairKit'): void {
     if (item === 'potion') {
-      if (c.inv.potions <= 0 || c.hp >= PLAYER_HP) return;
+      const maxHp = maxHpFor(c.inv);
+      if (c.inv.potions <= 0 || c.hp >= maxHp) return;
       c.inv.potions--;
-      c.hp = Math.min(PLAYER_HP, c.hp + POTION_HEAL);
+      c.hp = Math.min(maxHp, c.hp + POTION_HEAL);
       this.sendInventory(c);
       this.broadcast({ t: 'event', kind: 'heal', data: { by: c.id } });
     } else {
@@ -697,6 +765,96 @@ export class Room {
       this.sendInventory(c);
       this.broadcast({ t: 'event', kind: 'baseRepair', data: { by: c.id } });
     }
+  }
+
+  /** Server-authoritative shop. Purchases only during prep; weapon-switch any time in-game. */
+  private handleShop(c: Client, action: ShopAction): void {
+    if (!c.joined || c.role === 'host' || c.ghost || !this.inGame()) return;
+    const inv = c.inv;
+
+    // switching the equipped weapon is allowed mid-fight (no purchase)
+    if (action.kind === 'setActiveWeapon') {
+      if (action.slot >= 0 && action.slot < inv.weapons.length) {
+        inv.activeWeapon = action.slot;
+        this.sendInventory(c);
+      }
+      return;
+    }
+
+    if (this.phase !== 'build') return; // the shop is open during the prep phase only
+
+    const deny = (reason: string): void => this.sendTo(c, { t: 'event', kind: 'shopDenied', data: { reason } });
+    const has = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+    const pay = (cost: number): boolean => {
+      // reject non-finite costs too — a malformed catalog key must never poison coins to NaN
+      if (!Number.isFinite(cost) || cost < 0 || c.coins < cost) {
+        deny(cost < 0 ? 'maxed' : 'cant-afford');
+        return false;
+      }
+      c.coins -= cost;
+      return true;
+    };
+
+    switch (action.kind) {
+      case 'buyWeapon': {
+        if (!has(WEAPONS, action.weapon)) return; // reject prototype-chain keys ("__proto__" etc.)
+        if (inv.weapons.length >= MAX_WEAPON_SLOTS) return deny('slots-full');
+        if (!pay(weaponBuyCost(action.weapon))) return;
+        addWeapon(inv, { type: action.weapon, level: 1 });
+        inv.activeWeapon = inv.weapons.length - 1; // equip what you just bought
+        break;
+      }
+      case 'upgradeWeapon': {
+        const w = inv.weapons[action.slot];
+        if (!w) return;
+        if (!pay(weaponUpgradeCost(w))) return;
+        w.level += 1;
+        break;
+      }
+      case 'sellWeapon': {
+        const w = inv.weapons[action.slot];
+        if (!w) return;
+        c.coins += weaponSellRefund(w);
+        inv.weapons.splice(action.slot, 1);
+        if (inv.activeWeapon >= inv.weapons.length) inv.activeWeapon = Math.max(0, inv.weapons.length - 1);
+        break;
+      }
+      case 'dropWeapon': {
+        const w = inv.weapons[action.slot];
+        if (!w) return;
+        inv.weapons.splice(action.slot, 1);
+        if (inv.activeWeapon >= inv.weapons.length) inv.activeWeapon = Math.max(0, inv.weapons.length - 1);
+        this.drops.spawnWeapon(c.x, c.z, w); // a teammate can grab the crate
+        this.broadcast({ t: 'event', kind: 'weaponDropped', data: { by: c.id } });
+        break;
+      }
+      case 'buyArmor': {
+        if (!pay(armorUpgradeCost(inv.armorTier))) return;
+        inv.armorTier += 1;
+        break;
+      }
+      case 'buyPowerup': {
+        if (action.powerup !== 'speed' && action.powerup !== 'maxhp' && action.powerup !== 'magnet') return;
+        if (!pay(powerupCost(inv, action.powerup))) return;
+        if (action.powerup === 'speed') inv.speedTier += 1;
+        else if (action.powerup === 'maxhp') {
+          inv.maxHpTier += 1;
+          c.hp = Math.min(maxHpFor(inv), c.hp + MAXHP_PER_TIER); // also tops you up by the gained HP
+        } else inv.magnet = true;
+        break;
+      }
+      case 'buyConsumable': {
+        if (action.item !== 'potion' && action.item !== 'repairKit' && action.item !== 'barricade') return;
+        if (!pay(SHOP_CONSUMABLES[action.item].price)) return;
+        if (action.item === 'potion') inv.potions += 1;
+        else if (action.item === 'repairKit') inv.repairKits += 1;
+        else inv.barricades += BARRICADE_BUNDLE;
+        break;
+      }
+      default:
+        return;
+    }
+    this.sendInventory(c);
   }
 
   // ── simulation tick (SERVER_TICK_HZ) ──
@@ -727,6 +885,7 @@ export class Room {
         this.elapsed,
         (pid, dmg, fx, fz) => this.damagePlayer(pid, dmg, fx, fz),
         (dmg) => this.damageBase(dmg),
+        (x, y, z) => this.zombieBreakBlock(x, y, z),
       );
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
       if (this.zombies.cleared) {
@@ -747,6 +906,17 @@ export class Room {
     }
   }
 
+  /** A zombie finished smashing a player-placed block. Remove it (placed-only, never
+   *  terrain/base) and broadcast the change + an FX event for the break sound/particles. */
+  private zombieBreakBlock(x: number, y: number, z: number): void {
+    if (!this.world.isPlaced(x, y, z)) return; // defensive: zombies smash only player blocks
+    const set = this.world.tryBreak(x, y, z, true);
+    if (set) {
+      this.broadcast({ t: 'blockSet', ...set });
+      this.broadcast({ t: 'event', kind: 'blockBreak', data: { x, y, z } });
+    }
+  }
+
   private damageBase(dmg: number): void {
     this.baseHp = Math.max(0, this.baseHp - dmg);
     // everyone gets a throttled "base under attack" alert (banner + sound + bar flash)
@@ -760,7 +930,8 @@ export class Room {
   private damagePlayer(pid: string, dmg: number, fromX = 0, fromZ = 0): void {
     const c = this.clients.get(pid);
     if (!c || c.role === 'host' || c.ghost || c.hp <= 0) return; // host is immortal; ghosts are already down
-    c.hp = Math.max(0, c.hp - dmg);
+    const reduced = dmg * (1 - armorReduction(c.inv.armorTier)); // armor softens the blow
+    c.hp = Math.max(0, c.hp - reduced);
     // shove the victim away from the zombie (the client owns movement, so we send the
     // impulse and it integrates it — same pattern as a position correction)
     const dx = c.x - fromX;
@@ -831,12 +1002,14 @@ export class Room {
         anim: c.anim,
         kills: c.statKills,
         qCorrect: c.statQCorrect,
+        coins: c.coins,
       });
     }
     return out;
   }
 
   private broadcastSnapshot(): void {
+    const tally = this.phase === 'build' ? this.skipTally() : { votes: 0, needed: 0 };
     this.broadcast({
       t: 'snapshot',
       players: this.playerSnapshots(),
@@ -848,6 +1021,8 @@ export class Room {
       phaseTimer: this.phase === 'build' || this.phase === 'question' ? Math.max(0, this.phaseTimer) : -1,
       paused: this.paused,
       timeOfDay: this.timeOfDay,
+      skipVotes: tally.votes,
+      skipNeeded: tally.needed,
     });
   }
 
@@ -864,7 +1039,12 @@ export class Room {
   }
 
   private sendInventory(c: Client): void {
-    this.sendTo(c, { t: 'inventory', inv: { ...c.inv } });
+    this.sendTo(c, { t: 'inventory', inv: this.cloneInv(c.inv), coins: c.coins });
+  }
+
+  /** Deep copy of an inventory for transport (never share the weapons array reference). */
+  private cloneInv(inv: PlayerInventory): PlayerInventory {
+    return { ...inv, weapons: inv.weapons.map((w) => ({ ...w })) };
   }
 
   private broadcast(msg: ServerMessage): void {

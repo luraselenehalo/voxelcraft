@@ -2,7 +2,7 @@
 // Pure data/logic — NO Three.js / DOM. Server decides every gameplay outcome
 // from these; client only reads them for display. Tune here, nowhere else.
 
-import type { Difficulty, ItemKind, PlayerInventory } from './protocol';
+import type { Difficulty, ItemKind, PlayerInventory, PowerupKind, WeaponInst, WeaponType } from './protocol';
 import { Block } from './registry';
 
 // ── base / players / combat ──
@@ -53,7 +53,9 @@ export const FLY_GRACE_SEC = 1.6; // how long a player may stay unsupported befo
 export const FLY_MAX_RISE = 3; // blocks above the last grounded Y that counts as flying
 
 // ── waves ──
-export const BUILD_PHASE_SEC = 20;
+// The between-wave "prep" phase (Pass 2): long enough to shop + rebuild. Players can
+// end it early with a unanimous skip vote (see Room); the host can force-skip too.
+export const PREP_PHASE_SEC = 300;
 export const MAX_WAVE = 10;
 
 export type QuestionLevel = 'easy' | 'medium' | 'hard' | 'hardest';
@@ -98,37 +100,169 @@ export function waveConfig(wave: number, difficulty: Difficulty = 'normal'): Wav
 export type RewardTier = 0 | 1 | 2;
 export const REWARD_FRACTION: Record<RewardTier, number> = { 0: 0, 1: 0.5, 2: 1 };
 
-// ── survival item economy (M4) ──
-// Players are NOT in creative: they start with a sword + a small barricade stash
-// and earn more by answering questions / collecting airdrops. All effects here.
+// ── survival item economy (M4 + Pass 2) ──
+// Players are NOT in creative: they start with a basic sword + a barricade stash and
+// a melee fist fallback, and earn coins (by killing zombies) to spend in the shop.
 export const STARTING_LOADOUT: PlayerInventory = {
-  swordLevel: 1,
+  weapons: [{ type: 'sword', level: 1 }],
+  activeWeapon: 0,
   potions: 1,
   repairKits: 0,
   barricades: 24,
+  armorTier: 0,
+  speedTier: 0,
+  maxHpTier: 0,
+  magnet: false,
 };
 
-export const SWORD_MAX_LEVEL = 4;
-/** Melee stats for a sword level (level 1 == base SWORD). */
-export function swordStats(level: number): { damage: number; knockback: number } {
-  const lv = Math.max(1, Math.min(SWORD_MAX_LEVEL, Math.floor(level)));
-  return {
-    damage: SWORD.damage + (lv - 1) * 3, // 6 → 9 → 12 → 15
-    knockback: SWORD.knockback + (lv - 1) * 1.5,
-  };
+/** A fresh, independent copy of the starting loadout (deep — never share the weapons array). */
+export function cloneLoadout(): PlayerInventory {
+  return { ...STARTING_LOADOUT, weapons: STARTING_LOADOUT.weapons.map((w) => ({ ...w })) };
 }
 
-export const POTION_HEAL = 12; // player HP restored per potion (capped at PLAYER_HP)
+export const POTION_HEAL = 12; // player HP restored per potion (capped at the player's max HP)
 export const REPAIR_KIT_HP = 100; // base HP restored per kit (capped at BASE_HP)
 export const BARRICADE_PER_DROP = 16; // barricades granted by one airdrop crate
 export const BARRICADE_BLOCK: number = Block.StoneBricks; // the block a barricade places
 
-/** How a freshly-granted item of each kind changes an inventory (mutates in place). */
+// ── coins (Pass 2) ──
+export const COIN_KILL_BASE = 5; // coins for a kill on wave 1
+export const COIN_KILL_PER_WAVE = 2; // +this per wave thereafter
+export function coinsForKill(wave: number): number {
+  return COIN_KILL_BASE + Math.max(0, wave - 1) * COIN_KILL_PER_WAVE;
+}
+
+// ── weapons (Pass 2 shop) ──
+export const MAX_WEAPON_SLOTS = 2;
+export interface WeaponTier {
+  damage: number;
+  knockback: number;
+  cooldownSec: number;
+  reach: number;
+  price: number; // coins: tier[0].price buys it at level 1; tier[L].price upgrades to level L+1
+}
+export interface WeaponDef {
+  name: string;
+  icon: string;
+  tiers: WeaponTier[]; // index = level-1
+}
+export const WEAPONS: Record<WeaponType, WeaponDef> = {
+  sword: {
+    name: 'Sword',
+    icon: '🗡️',
+    tiers: [
+      { damage: 6, knockback: 6, cooldownSec: 0.5, reach: 4, price: 25 },
+      { damage: 9, knockback: 7, cooldownSec: 0.5, reach: 4, price: 40 },
+      { damage: 13, knockback: 8, cooldownSec: 0.5, reach: 4, price: 90 },
+    ],
+  },
+  axe: {
+    name: 'Axe',
+    icon: '🪓',
+    tiers: [
+      { damage: 11, knockback: 9, cooldownSec: 0.8, reach: 3.5, price: 55 },
+      { damage: 16, knockback: 10, cooldownSec: 0.8, reach: 3.5, price: 110 },
+      { damage: 22, knockback: 11, cooldownSec: 0.8, reach: 3.5, price: 180 },
+    ],
+  },
+  spear: {
+    name: 'Spear',
+    icon: '🔱',
+    tiers: [
+      { damage: 7, knockback: 5, cooldownSec: 0.55, reach: 5.5, price: 50 },
+      { damage: 10, knockback: 6, cooldownSec: 0.55, reach: 5.5, price: 100 },
+      { damage: 14, knockback: 7, cooldownSec: 0.55, reach: 6, price: 160 },
+    ],
+  },
+};
+/** Bare-fist fallback when a player owns no weapon (e.g. sold/dropped both). */
+export const FISTS: WeaponTier = { damage: 3, knockback: 3, cooldownSec: 0.6, reach: 3, price: 0 };
+export const SELL_REFUND_FRACTION = 0.5; // fraction of the coins invested refunded on sell
+
+export function weaponMaxLevel(type: WeaponType): number {
+  return WEAPONS[type].tiers.length;
+}
+export function weaponTier(w: WeaponInst): WeaponTier {
+  const t = WEAPONS[w.type].tiers;
+  return t[Math.max(0, Math.min(t.length - 1, w.level - 1))]!;
+}
+export function weaponBuyCost(type: WeaponType): number {
+  return WEAPONS[type].tiers[0]!.price;
+}
+/** Coins to upgrade this weapon one level, or -1 if already maxed. */
+export function weaponUpgradeCost(w: WeaponInst): number {
+  if (w.level >= weaponMaxLevel(w.type)) return -1;
+  return WEAPONS[w.type].tiers[w.level]!.price; // tier index `level` is the next level's tier
+}
+/** Coins refunded for selling this weapon (a fraction of total invested). */
+export function weaponSellRefund(w: WeaponInst): number {
+  let invested = 0;
+  for (let i = 0; i < w.level; i++) invested += WEAPONS[w.type].tiers[i]!.price;
+  return Math.floor(invested * SELL_REFUND_FRACTION);
+}
+
+/** Stats of the player's currently-equipped weapon (or fists if none). */
+export function activeWeaponStats(inv: PlayerInventory): WeaponTier {
+  const w = inv.weapons[inv.activeWeapon] ?? inv.weapons[0];
+  return w ? weaponTier(w) : FISTS;
+}
+
+// ── armor (Pass 2 shop): incoming-damage reduction ──
+export const ARMOR_TIERS: ReadonlyArray<{ name: string; reduction: number; price: number }> = [
+  { name: 'None', reduction: 0, price: 0 },
+  { name: 'Leather', reduction: 0.15, price: 50 },
+  { name: 'Iron', reduction: 0.3, price: 120 },
+  { name: 'Diamond', reduction: 0.45, price: 220 },
+];
+export function armorUpgradeCost(tier: number): number {
+  if (tier >= ARMOR_TIERS.length - 1) return -1;
+  return ARMOR_TIERS[tier + 1]!.price;
+}
+export function armorReduction(tier: number): number {
+  return ARMOR_TIERS[Math.max(0, Math.min(ARMOR_TIERS.length - 1, tier))]!.reduction;
+}
+
+// ── magic power-ups (Pass 2 shop) ──
+export const POWERUPS: Record<PowerupKind, { name: string; icon: string; price: number; max: number }> = {
+  speed: { name: 'Swift Boots', icon: '🥾', price: 80, max: 2 },
+  maxhp: { name: 'Vitality', icon: '❤️', price: 70, max: 3 },
+  magnet: { name: 'Coin Magnet', icon: '🧲', price: 90, max: 1 },
+};
+export const SPEED_PER_TIER = 0.18; // +18% move speed per tier (applied client-side)
+export const MAXHP_PER_TIER = 6; // +6 max HP per tier
+export const MAGNET_PICKUP_RADIUS = 5; // airdrop pickup radius when the magnet is owned
+export function maxHpFor(inv: PlayerInventory): number {
+  return PLAYER_HP + inv.maxHpTier * MAXHP_PER_TIER;
+}
+export function pickupRadiusFor(inv: PlayerInventory): number {
+  return inv.magnet ? MAGNET_PICKUP_RADIUS : PICKUP_RADIUS;
+}
+export function powerupTier(inv: PlayerInventory, k: PowerupKind): number {
+  return k === 'speed' ? inv.speedTier : k === 'maxhp' ? inv.maxHpTier : inv.magnet ? 1 : 0;
+}
+/** Coins to buy the next tier of a power-up, or -1 if maxed. */
+export function powerupCost(inv: PlayerInventory, k: PowerupKind): number {
+  return powerupTier(inv, k) >= POWERUPS[k].max ? -1 : POWERUPS[k].price;
+}
+
+// ── consumables (Pass 2 shop) ──
+export const BARRICADE_BUNDLE = 8; // barricades per shop purchase
+export const SHOP_CONSUMABLES = {
+  potion: { price: 20, icon: '🧪' },
+  repairKit: { price: 45, icon: '🧰' },
+  barricade: { price: 16, icon: '🧱' }, // price for a bundle of BARRICADE_BUNDLE
+} as const;
+
+/** How a freshly-granted airdrop item changes an inventory (mutates in place). */
 export function grantItem(inv: PlayerInventory, kind: ItemKind): void {
   switch (kind) {
-    case 'sword':
-      inv.swordLevel = Math.min(SWORD_MAX_LEVEL, inv.swordLevel + 1);
+    case 'sword': {
+      // upgrade the active weapon a level (or hand out a sword if somehow weaponless)
+      const w = inv.weapons[inv.activeWeapon] ?? inv.weapons[0];
+      if (!w) inv.weapons.push({ type: 'sword', level: 1 });
+      else if (w.level < weaponMaxLevel(w.type)) w.level += 1;
       break;
+    }
     case 'potion':
       inv.potions += 1;
       break;
@@ -139,6 +273,13 @@ export function grantItem(inv: PlayerInventory, kind: ItemKind): void {
       inv.barricades += BARRICADE_PER_DROP;
       break;
   }
+}
+
+/** Add a weapon to the loadout if there's a free slot. Returns false if full. */
+export function addWeapon(inv: PlayerInventory, w: WeaponInst): boolean {
+  if (inv.weapons.length >= MAX_WEAPON_SLOTS) return false;
+  inv.weapons.push({ ...w });
+  return true;
 }
 
 // ── airdrops ──
@@ -157,6 +298,13 @@ export function cratesForTier(tier: RewardTier, players: number): number {
   if (tier === 1) return Math.max(1, Math.ceil(players / 2)); // reduced
   return 0;
 }
+
+// ── anti-tower griefing (Pass 2) ──
+// When a zombie can't reach its player target (e.g. someone pillared up on placed
+// blocks), it smashes the player-placed block in its way instead. It NEVER breaks
+// terrain or the base — only blocks players placed this match.
+export const ZOMBIE_STUCK_SEC = 0.7; // time pushing fruitlessly toward a target before it turns on blocks
+export const ZOMBIE_BLOCK_BREAK_SEC = 1.6; // time to chew through one placed block (the "short delay")
 
 // ── question flow ──
 export const QUESTION_DISCONNECT_SKIP_SEC = 5; // re-pick if the called-on player drops

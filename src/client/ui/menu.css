@@ -1136,3 +1136,107 @@ body.mobile canvas {
 .mp-q-choice {
   min-height: 48px;
 }
+
+/* ===== Pass 2: shop ===== */
+.mp-shop {
+  position: fixed;
+  inset: 0;
+  z-index: 47;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(6, 10, 16, 0.55);
+  pointer-events: auto;
+}
+.mp-shop.hidden {
+  display: none;
+}
+.mp-shop-card {
+  width: min(560px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  background: #141b26;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+.mp-shop-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: #1b2433;
+}
+.mp-shop-title {
+  font-size: 20px;
+  font-weight: bold;
+  color: #fff;
+}
+.mp-shop-coins {
+  margin-left: auto;
+  font-size: 18px;
+  font-weight: bold;
+  color: #ffd76a;
+}
+.mp-shop-body {
+  padding: 10px 16px 16px;
+  overflow-y: auto;
+}
+.mp-shop-section {
+  margin-top: 12px;
+}
+.mp-shop-sectitle {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: #8aa0bf;
+  margin-bottom: 6px;
+}
+.mp-shop-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  margin-bottom: 5px;
+}
+.mp-shop-rowlabel {
+  flex: 1 1 40%;
+  min-width: 120px;
+  color: #e7eefb;
+  font-size: 15px;
+}
+.mp-shop-tag {
+  font-size: 12px;
+  font-weight: bold;
+  color: #6fe07a;
+  padding: 4px 8px;
+}
+.mp-shop-note {
+  font-size: 13px;
+  color: #b08aa0;
+  padding: 4px 4px 0;
+}
+
+/* touch shop + ready buttons (co-op survival, prep phase) */
+.tc-shop {
+  top: 14px;
+  left: 14px;
+  width: 50px;
+  height: 50px;
+  font-size: 24px;
+  border-radius: 10px;
+}
+.tc-ready {
+  top: 14px;
+  left: 74px;
+  min-width: 64px;
+  height: 50px;
+  font-size: 18px;
+  border-radius: 10px;
+}

@@ -36,8 +36,8 @@ export class Nametag {
   }
 
   /** Update the label; re-renders the canvas only when something changed. */
-  setText(name: string, kills: number, qCorrect: number): void {
-    const key = `${name}|${kills}|${qCorrect}`;
+  setText(name: string, kills: number, qCorrect: number, coins: number): void {
+    const key = `${name}|${kills}|${qCorrect}|${coins}`;
     if (key === this.cache) return;
     this.cache = key;
     const c = this.ctx;
@@ -55,10 +55,10 @@ export class Nametag {
     c.fillStyle = '#fff';
     c.fillText(label, CANVAS_W / 2, 28);
 
-    // stat row (bottom): ⚔️kills  ✅correct
+    // stat row (bottom): ⚔️kills  ✅correct  💰coins
     c.font = EMOJI_FONT;
     c.fillStyle = '#ffe08a';
-    c.fillText(`⚔️${kills}   ✅${qCorrect}`, CANVAS_W / 2, 74);
+    c.fillText(`⚔️${kills}  ✅${qCorrect}  💰${coins}`, CANVAS_W / 2, 74);
 
     this.texture.needsUpdate = true;
     this.sprite.visible = true;

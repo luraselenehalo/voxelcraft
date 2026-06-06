@@ -3,25 +3,26 @@
 // item kind they hold (so players can see what's worth grabbing).
 
 import * as THREE from 'three';
-import type { DropSnapshot, ItemKind } from '../../shared/protocol';
+import type { DropSnapshot } from '../../shared/protocol';
 import { PICKUP_RADIUS } from '../../shared/gameRules';
 
-const KIND_COLOR: Record<ItemKind, number> = {
+const KIND_COLOR: Record<string, number> = {
   sword: 0x8fa3b8, // steel
   potion: 0xe0556f, // red
   repairKit: 0x4fb060, // green
   barricade: 0xb08a4a, // tan
+  weapon: 0xc9a227, // gold — a dropped weapon a teammate can grab
 };
 
 interface Crate {
   group: THREE.Group;
-  kind: ItemKind;
+  kind: string;
   x: number;
   y: number;
   z: number;
 }
 
-function buildCrate(kind: ItemKind): THREE.Group {
+function buildCrate(kind: string): THREE.Group {
   const g = new THREE.Group();
   const color = KIND_COLOR[kind] ?? 0xffffff;
   const body = new THREE.Mesh(
@@ -55,11 +56,10 @@ export class RemoteDrops {
     for (const d of drops) {
       seen.add(d.id);
       if (!this.map.has(d.id)) {
-        const kind = d.kind as ItemKind;
-        const group = buildCrate(kind);
+        const group = buildCrate(d.kind);
         group.position.set(d.pos[0], d.pos[1], d.pos[2]);
         this.scene.add(group);
-        this.map.set(d.id, { group, kind, x: d.pos[0], y: d.pos[1], z: d.pos[2] });
+        this.map.set(d.id, { group, kind: d.kind, x: d.pos[0], y: d.pos[1], z: d.pos[2] });
       }
     }
     for (const id of [...this.map.keys()]) if (!seen.has(id)) this.remove(id);
@@ -73,10 +73,10 @@ export class RemoteDrops {
     }
   }
 
-  /** The id of the nearest crate the player can collect, or null. */
-  nearestPickup(px: number, py: number, pz: number): number | null {
+  /** The id of the nearest crate the player can collect within `radius`, or null. */
+  nearestPickup(px: number, py: number, pz: number, radius = PICKUP_RADIUS): number | null {
     let best: number | null = null;
-    let bestD = PICKUP_RADIUS * PICKUP_RADIUS;
+    let bestD = radius * radius;
     for (const [id, c] of this.map) {
       if (Math.abs(c.y - py) > 2.5) continue;
       const dx = c.x - px;

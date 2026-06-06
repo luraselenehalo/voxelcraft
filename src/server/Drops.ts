@@ -3,15 +3,21 @@
 // who walks onto a crate collects it. Pure Node — NO Three.js / DOM.
 
 import { ARENA, ARENA_HALF } from '../shared/arena';
-import { DROP_WEIGHTS, PICKUP_RADIUS } from '../shared/gameRules';
-import type { DropSnapshot, ItemKind } from '../shared/protocol';
+import { DROP_WEIGHTS } from '../shared/gameRules';
+import type { DropSnapshot, ItemKind, WeaponInst } from '../shared/protocol';
+
+export interface DropContents {
+  kind: ItemKind | 'weapon';
+  weapon?: WeaponInst; // weapon crates only
+}
 
 interface Drop {
   id: number;
   x: number;
   y: number;
   z: number;
-  kind: ItemKind;
+  kind: ItemKind | 'weapon';
+  weapon?: WeaponInst;
 }
 
 const TOTAL_WEIGHT = DROP_WEIGHTS.reduce((s, w) => s + w.weight, 0);
@@ -51,16 +57,32 @@ export class Drops {
     }
   }
 
-  /** A player at (px,py,pz) tries to grab crate `id`. Returns its kind, or null. */
-  collect(id: number, px: number, py: number, pz: number): ItemKind | null {
+  /** Spawn a single crate carrying a specific weapon (a dropped/shared weapon). */
+  spawnWeapon(x: number, z: number, weapon: WeaponInst): void {
+    const id = this.nextId++;
+    this.drops.set(id, { id, x, y: ARENA.groundY + 1, z, kind: 'weapon', weapon: { ...weapon } });
+  }
+
+  /** A player at (px,py,pz) within `radius` tries to grab crate `id`. `accept` can veto
+   *  the pickup (e.g. weapon slots full) — the crate then stays. Returns contents, or null. */
+  collect(
+    id: number,
+    px: number,
+    py: number,
+    pz: number,
+    radius: number,
+    accept: (c: DropContents) => boolean = () => true,
+  ): DropContents | null {
     const d = this.drops.get(id);
     if (!d) return null;
     const dx = d.x - px;
     const dz = d.z - pz;
-    if (dx * dx + dz * dz > PICKUP_RADIUS * PICKUP_RADIUS) return null;
+    if (dx * dx + dz * dz > radius * radius) return null;
     if (Math.abs(d.y - py) > 2.5) return null;
+    const contents: DropContents = { kind: d.kind, weapon: d.weapon };
+    if (!accept(contents)) return null; // leave the crate for someone with room
     this.drops.delete(id);
-    return d.kind;
+    return contents;
   }
 
   clear(): void {
@@ -69,7 +91,8 @@ export class Drops {
 
   snapshot(): DropSnapshot[] {
     const out: DropSnapshot[] = [];
-    for (const d of this.drops.values()) out.push({ id: d.id, pos: [d.x, d.y, d.z], kind: d.kind });
+    for (const d of this.drops.values())
+      out.push({ id: d.id, pos: [d.x, d.y, d.z], kind: d.kind, wType: d.weapon?.type, wLevel: d.weapon?.level });
     return out;
   }
 }

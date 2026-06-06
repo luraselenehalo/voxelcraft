@@ -66,7 +66,7 @@ export class RemotePlayers {
       if (!r) r = this.create(p.id);
       r.buf.push({ t: nowMs, x: p.pos[0], y: p.pos[1], z: p.pos[2], yaw: p.yaw, pitch: p.pitch });
       if (r.buf.length > 24) r.buf.shift();
-      r.nametag.setText(this.roster.get(p.id)?.name ?? '', p.kills, p.qCorrect);
+      r.nametag.setText(this.roster.get(p.id)?.name ?? '', p.kills, p.qCorrect, p.coins);
     }
     for (const id of [...this.map.keys()]) if (!seen.has(id)) this.remove(id);
   }

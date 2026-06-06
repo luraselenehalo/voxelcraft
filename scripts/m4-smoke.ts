@@ -112,7 +112,11 @@ async function main(): Promise<void> {
     { t: 'inventory' }
   >;
   check(startInv.inv.barricades > 0, `starts with ${startInv.inv.barricades} barricades`);
-  check(startInv.inv.swordLevel === 1, 'starts at sword level 1');
+  check(
+    startInv.inv.weapons.length === 1 && startInv.inv.weapons[0]!.type === 'sword' && startInv.inv.weapons[0]!.level === 1,
+    'starts with a level-1 sword',
+  );
+  check(startInv.coins === 0, 'starts with 0 coins');
   await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build' && m.wave === 1, 4000, 'build phase');
   check(true, 'host:start → build phase (wave 1)');
 
@@ -156,11 +160,12 @@ async function main(): Promise<void> {
       >;
       const before = startInv.inv;
       const a = inv2.inv;
+      const wlvl = (inv: typeof a): number => inv.weapons.reduce((s, w) => s + w.level, 0);
       const grew =
         a.barricades > before.barricades ||
         a.potions > before.potions ||
         a.repairKits > before.repairKits ||
-        a.swordLevel > before.swordLevel;
+        wlvl(a) > wlvl(before);
       check(grew, `collecting the ${drop.kind} crate grants an item`);
       pickupTested = true;
     }
