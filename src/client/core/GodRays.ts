@@ -108,9 +108,10 @@ export class GodRays {
     if (this.tmp.z > 1) return false; // sun behind the camera
 
     const elev = THREE.MathUtils.clamp(sunDir.y * 3.0, 0, 1); // fade out near/below horizon
+    if (elev <= 0) return false; // sun at/below the horizon (night) → god rays OFF entirely
     const onScreen = THREE.MathUtils.clamp(1.3 - Math.max(Math.abs(this.tmp.x), Math.abs(this.tmp.y)), 0, 1);
     const intensity = elev * (0.4 + 0.6 * onScreen);
-    if (intensity <= 0.01) return false;
+    if (!(intensity > 0.01)) return false; // also rejects NaN (degenerate projection)
 
     this.mat.uniforms.uIntensity.value = intensity;
     (this.mat.uniforms.uSun.value as THREE.Vector2).set(this.tmp.x * 0.5 + 0.5, this.tmp.y * 0.5 + 0.5);

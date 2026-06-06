@@ -1136,7 +1136,7 @@ async function main(): Promise<void> {
     // sky-light colour drives the baked sky term; block light stays warm/constant
     const u = chunks.terrainUniforms;
     u.uSkyColor.value.copy(atmo.tint);
-    engine.updateSun(atmo.sunDir, player.position);
+    engine.updateSun(atmo.sunDir, player.position, atmo.sunDirReal); // god rays gate on the REAL (night-aware) sun dir
     engine.sun.intensity = atmo.sunIntensity;
     engine.hemi.intensity = atmo.hemiIntensity;
     // feed the sun shadow map into the terrain shader (Fancy only; strength 0 = Fast).

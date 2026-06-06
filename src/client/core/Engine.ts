@@ -190,8 +190,10 @@ export class Engine {
    * shadow map is only re-rendered when the player or sun moved enough to matter —
    * so standing still costs nothing and walking refreshes a few times a second.
    */
-  updateSun(sunDir: THREE.Vector3, center: THREE.Vector3): void {
-    this.curSunDir.copy(sunDir); // drives the god-ray screen position
+  updateSun(sunDir: THREE.Vector3, center: THREE.Vector3, godRayDir: THREE.Vector3 = sunDir): void {
+    // god rays use the REAL sun dir (dips below the horizon at night → they switch off),
+    // while the shadow light keeps the clamped `sunDir` so mob/terrain lighting is unchanged.
+    this.curSunDir.copy(godRayDir); // drives the god-ray screen position + horizon gate
     this.sun.position.set(center.x + sunDir.x * SUN_DIST, center.y + sunDir.y * SUN_DIST, center.z + sunDir.z * SUN_DIST);
     this.sun.target.position.copy(center);
     this.shadowDirty = false;
