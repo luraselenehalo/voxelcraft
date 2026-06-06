@@ -17,6 +17,8 @@ export class Player {
   pitch = 0;
   onGround = false;
   flying = false;
+  /** ghost spectator: fly with no collision (passes through walls); set while dead in co-op */
+  noclip = false;
 
   /** hotbar selection (block id) */
   selected: Block = Block.Grass;

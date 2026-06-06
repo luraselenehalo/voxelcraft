@@ -40,10 +40,15 @@ import { SkinScreen } from './ui/SkinScreen';
 import { Chat } from './ui/Chat';
 import { MultiplayerFlow } from './ui/mp/MultiplayerFlow';
 import { BaseHPBar } from './ui/mp/BaseHPBar';
-import { NetClient, type JoinInfo } from './net/NetClient';
+import { WaveBanner } from './ui/mp/WaveBanner';
+import { InventoryHUD } from './ui/mp/InventoryHUD';
+import { QuestionOverlay } from './ui/mp/QuestionOverlay';
+import { GameOverScreen } from './ui/mp/GameOverScreen';
+import { HostPanel } from './ui/mp/HostPanel';
+import { NetClient, type JoinInfo, type NetUI } from './net/NetClient';
 import type { Connection } from './net/Connection';
 import type { LobbyPlayer } from '../shared/protocol';
-import { BASE_HP, PLAYER_HP } from '../shared/gameRules';
+import { BASE_HP, PLAYER_HP, BARRICADE_BLOCK } from '../shared/gameRules';
 import { SaveManager } from './persistence/SaveManager';
 
 const REACH = 6;
@@ -232,6 +237,13 @@ async function main(): Promise<void> {
   };
 
   const backToTitle = (): void => {
+    // leaving a co-op session: the arena replaced the single-player world and a live
+    // NetClient is still streaming — a full reload is the clean, safe teardown (the
+    // game-over path does the same). Without it, single-player afterward stays in co-op mode.
+    if (net) {
+      location.reload();
+      return;
+    }
     hideAllPanels();
     panel = 'none';
     screen = 'menu';
@@ -283,6 +295,7 @@ async function main(): Promise<void> {
 
   const toggleInventory = (): void => {
     if (screen !== 'playing') return;
+    if (net) return; // co-op uses the survival item strip, not the creative inventory
     if (panel === 'inventory') {
       inventory.setOpen(false);
       panel = 'none';
@@ -423,11 +436,147 @@ async function main(): Promise<void> {
   let timeOfDay = 0.3;
   let timePaused = false;
   let net: NetClient | null = null; // co-op session (null = single-player)
+  let coopModal: 'none' | 'gameover' | 'hostpanel' = 'none'; // co-op overlay that grabs the cursor
+  // between-wave quiz: the called-on player answers with number keys (stays pointer-locked)
+  let questionActive = false;
+  let questionIsTarget = false;
+  let coopGhost = false; // local player is currently a dead ghost
+  let lastSpaceTap = -1; // for the host's double-tap-space fly toggle
+  let qHideTimer: number | null = null; // pending question-result auto-hide
   const baseHpBar = new BaseHPBar(app); // co-op base + player HP HUD
+  const waveBanner = new WaveBanner(app); // co-op phase/wave status
+  const inventoryHud = new InventoryHUD(app); // co-op survival items
+  const questionOverlay = new QuestionOverlay(app); // co-op between-wave quiz
+  const gameOverScreen = new GameOverScreen(app); // co-op victory/defeat
+
+  // small co-op status overlays (role chip, paused banner, ghost banner)
+  const roleChip = document.createElement('div');
+  roleChip.id = 'coop-role';
+  roleChip.className = 'hidden';
+  const pausedOverlay = document.createElement('div');
+  pausedOverlay.id = 'coop-paused';
+  pausedOverlay.className = 'hidden';
+  pausedOverlay.textContent = 'PAUSED';
+  const ghostBanner = document.createElement('div');
+  ghostBanner.id = 'coop-ghost';
+  ghostBanner.className = 'hidden';
+  ghostBanner.textContent = '👻 You died — fly as a ghost. Answer bonus questions to repair the base. Respawn at wave end.';
+  app.append(roleChip, pausedOverlay, ghostBanner);
+
+  const hostPanel = new HostPanel(app, {
+    onPause: () => net?.sendHostPause(),
+    onSkip: () => net?.sendHostSkip(),
+    onEnd: () => net?.sendHostEnd(),
+    onKick: (pid) => net?.sendHostKick(pid),
+    onDifficulty: (d) => {
+      net?.sendHostDifficulty(d);
+      hostPanel.setDifficulty(d);
+    },
+    onClose: () => closeHostPanel(),
+  });
+  const closeHostPanel = (): void => {
+    hostPanel.setVisible(false);
+    coopModal = 'none';
+    if (screen === 'playing') input.requestLock();
+  };
+  const openHostPanel = (): void => {
+    if (!net || net.role !== 'host') return;
+    coopModal = 'hostpanel';
+    hostPanel.setVisible(true);
+    document.exitPointerLock();
+  };
 
   // Enter the co-op arena once the host starts (handed a live connection by MultiplayerFlow).
   const startMultiplayer = (conn: Connection, players: LobbyPlayer[], joinInfo: JoinInfo | null): void => {
+    if (net) net.dispose(); // defensive: never stack two live NetClients
+    questionOverlay.hide();
+    gameOverScreen.hide();
     entities.clear(); // drop single-player mobs
+
+    const coopEvent = (kind: string, data: unknown): void => {
+      const d = (data ?? {}) as { wave?: number; by?: string; item?: string; id?: string };
+      const mine = d.id === conn.playerId;
+      switch (kind) {
+        case 'buildStart':
+          chat.addMessage(`— Wave ${d.wave ?? '?'}: build your defences! —`);
+          break;
+        case 'waveStart':
+          chat.addMessage(`— Wave ${d.wave ?? '?'} incoming! —`);
+          audio.break();
+          break;
+        case 'pickup':
+          if (d.by === conn.playerId) audio.place();
+          break;
+        case 'baseRepair':
+          audio.place();
+          break;
+        case 'death':
+          if (mine) chat.addMessage('💀 You died! Fly as a ghost — answer bonus questions to repair the base.');
+          break;
+        case 'respawn':
+          if (mine) chat.addMessage('✨ Respawned (starting loadout).');
+          break;
+        case 'antifly':
+          if (mine) chat.addMessage('⚠ Flight is disabled for survival players.');
+          break;
+        default:
+          break;
+      }
+    };
+
+    const ui: NetUI = {
+      onInventory: (inv) => inventoryHud.setInventory(inv),
+      onQuestion: (q, isTarget) => {
+        // the target answers with number keys and stays pointer-locked (robust: no
+        // re-lock dance). Click handler is kept as a fallback when not locked.
+        if (qHideTimer) {
+          clearTimeout(qHideTimer); // a prior result's auto-hide must not dismiss this new question
+          qHideTimer = null;
+        }
+        questionActive = true;
+        questionIsTarget = isTarget;
+        questionOverlay.showQuestion(
+          { id: q.id, text: q.text, choices: q.choices, answerTime: q.answerTime, targetName: q.targetName, bonus: q.bonus },
+          isTarget,
+          (choice) => net?.sendAnswer(q.id, choice),
+        );
+      },
+      onQuestionResult: (r) => {
+        questionActive = false;
+        questionOverlay.showResult({
+          correct: r.correct,
+          correctChoice: r.correctChoice,
+          answeredBy: r.answeredBy,
+          rewardTier: r.rewardTier,
+          bonus: r.bonus,
+        });
+        if (qHideTimer) clearTimeout(qHideTimer);
+        qHideTimer = window.setTimeout(() => {
+          questionOverlay.hide();
+          qHideTimer = null;
+        }, 3500);
+      },
+      onGameOver: (stats) => {
+        questionActive = false;
+        if (qHideTimer) {
+          clearTimeout(qHideTimer);
+          qHideTimer = null;
+        }
+        questionOverlay.hide();
+        coopModal = 'gameover';
+        document.exitPointerLock();
+        gameOverScreen.show(stats, () => location.reload());
+      },
+      onEvent: coopEvent,
+      onRoster: (roster) => hostPanel.setPlayers(roster, conn.playerId),
+      onError: (reason) => {
+        if (reason === 'kicked') {
+          // return to a CLEAN menu URL (drop ?host=1) so we don't auto-reconnect into a kick loop
+          window.location.href = location.origin + location.pathname;
+        }
+      },
+    };
+
     net = new NetClient({
       conn,
       scene: engine.scene,
@@ -438,9 +587,27 @@ async function main(): Promise<void> {
       chat: { addMessage: (t) => chat.addMessage(t) },
       particles,
       joinInfo,
+      ui,
     });
     net.setRoster(players);
+    const isHost = conn.role === 'host';
+    coopModal = 'none';
+    questionActive = false;
+    questionIsTarget = false;
+    coopGhost = false;
+    player.flying = false;
+    player.noclip = false;
     baseHpBar.setVisible(true);
+    waveBanner.setVisible(true);
+    // host = creative observer/builder (hotbar + fly); player = survival (item strip)
+    inventoryHud.setVisible(!isHost);
+    hotbar.setVisible(isHost);
+    if (!isHost) player.selected = BARRICADE_BLOCK; // the hand holds what you place
+    roleChip.classList.remove('hidden');
+    roleChip.classList.toggle('host', isHost);
+    roleChip.textContent = isHost ? '🛠 HOST  ·  H = controls' : '🎮 Player';
+    hostPanel.setVisible(false);
+    hostPanel.setPlayers(players, conn.playerId);
     engine.setFog(80, 230); // fixed fog for the bounded arena
     mainMenu.hide();
     hideAllPanels();
@@ -500,6 +667,7 @@ async function main(): Promise<void> {
   };
 
   const tryBreak = (): void => {
+    if (net?.ghost) return; // ghosts can't interact
     // co-op: a zombie in reach takes priority over breaking a block (melee)
     if (net) {
       const zid = net.findAttackTarget(eye, dir);
@@ -534,13 +702,24 @@ async function main(): Promise<void> {
     const z = currentHit.z + currentHit.nz;
     if (y < 0 || y >= WORLD_HEIGHT) return;
     if (isSolid(world.getBlock(x, y, z))) return;
-    const block = hotbar.selected;
-    if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
     if (net) {
-      net.sendPlace(x, y, z, block); // server validates + echoes blockSet
+      if (net.ghost) return; // ghosts can't build
+      if (net.role === 'host') {
+        // host = creative: place the selected hotbar block, unlimited
+        const sel = hotbar.selected;
+        if (BLOCKS[sel]?.solid && playerIntersects(x, y, z)) return;
+        net.sendPlace(x, y, z, sel);
+        audio.place();
+        return;
+      }
+      if (net.inv.barricades <= 0) return; // survival: out of barricade blocks
+      if (playerIntersects(x, y, z)) return; // barricade block is solid
+      net.sendPlace(x, y, z, BARRICADE_BLOCK); // server validates inventory + echoes blockSet
       audio.place();
       return;
     }
+    const block = hotbar.selected;
+    if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
     const prev = world.getBlock(x, y, z);
     if (world.setBlock(x, y, z, block)) {
       save.recordEdit(x, y, z, block);
@@ -555,7 +734,7 @@ async function main(): Promise<void> {
     if (locked) {
       hideAllPanels();
       panel = 'none';
-    } else if (screen === 'playing' && panel === 'none') {
+    } else if (screen === 'playing' && panel === 'none' && coopModal === 'none' && !questionActive) {
       pauseMenu.show();
       panel = 'pause';
     }
@@ -563,6 +742,8 @@ async function main(): Promise<void> {
 
   input.onPointerDown = (button) => {
     if (chat.isOpen) return; // typing — don't break/place
+    if (net?.paused) return; // game paused by the host
+    if (questionActive && questionIsTarget) return; // answering a quiz — ignore world clicks
     if (button === 0) tryBreak();
     else if (button === 2) tryPlace();
     if (button === 0 || button === 2) triggerSwing();
@@ -572,7 +753,8 @@ async function main(): Promise<void> {
 
   input.onKeyDown = (code) => {
     if (code === 'Escape') {
-      if (panel === 'inventory') toggleInventory();
+      if (coopModal === 'hostpanel') closeHostPanel();
+      else if (panel === 'inventory') toggleInventory();
       else if (panel === 'settings') closeSettings();
       else if (panel === 'skins') closeSkins();
       else if (panel === 'pause') resumeGame();
@@ -582,14 +764,44 @@ async function main(): Promise<void> {
       toggleInventory();
       return;
     }
+    // host control panel toggle (works locked or not, so the host can close it)
+    if (code === 'KeyH' && net && net.role === 'host' && screen === 'playing') {
+      if (coopModal === 'hostpanel') closeHostPanel();
+      else if (coopModal === 'none') openHostPanel();
+      return;
+    }
     if (screen !== 'playing' || !input.locked) return;
+
+    // called-on player answers the quiz with number keys (1–4) or A–D
+    if (questionActive && questionIsTarget) {
+      const idx = choiceFromKey(code);
+      if (idx >= 0) {
+        questionOverlay.submit(idx);
+        return;
+      }
+    }
 
     if (code.startsWith('Digit')) {
       const n = Number(code.slice(5));
       if (n >= 1 && n <= 9) hotbar.setIndex(n - 1);
     } else if (code === 'KeyF') {
+      if (net && net.role !== 'host') return; // only the host flies in co-op (survival = no fly)
       player.flying = !player.flying;
       player.velocity.set(0, 0, 0);
+    } else if (code === 'Space') {
+      // host: double-tap space toggles creative flight (Minecraft-style)
+      if (net && net.role === 'host') {
+        const now = performance.now();
+        if (now - lastSpaceTap < 300) {
+          player.flying = !player.flying;
+          player.velocity.set(0, 0, 0);
+        }
+        lastSpaceTap = now;
+      }
+    } else if (code === 'KeyQ') {
+      if (net) net.sendUseItem('potion');
+    } else if (code === 'KeyR') {
+      if (net) net.sendUseItem('repairKit');
     } else if (code === 'KeyB') {
       viewMode = (viewMode + 1) % 3; // first → third-back → third-front
     } else if (code === 'F3') {
@@ -622,7 +834,7 @@ async function main(): Promise<void> {
 
   // ---------------- main loop ----------------
   engine.start((dt) => {
-    const active = screen === 'playing' && input.locked && !chat.isOpen;
+    const active = screen === 'playing' && input.locked && !chat.isOpen && !net?.paused;
 
     if (active) {
       controller.update(dt);
@@ -636,10 +848,22 @@ async function main(): Promise<void> {
     chunks.update(player.position);
     engine.tickAutoResolution(dt); // dynamic resolution toward a smooth frame rate
     if (net) {
-      net.update(dt); // send our position, drive remote players + zombies
+      net.update(dt); // send our position, drive remote players + zombies + crates
       timeOfDay = net.timeOfDay; // server owns the day/night cycle in co-op
       baseHpBar.setBase(net.baseHp, BASE_HP);
       baseHpBar.setPlayer(net.hp, PLAYER_HP);
+      waveBanner.update(net.phase, net.wave, net.phaseTimer, net.zombiesLeft);
+      questionOverlay.tick(); // self-counts (works during the wave, where phaseTimer is -1)
+      // death ⇄ respawn: become / stop being a free-flying ghost
+      if (net.ghost !== coopGhost) {
+        coopGhost = net.ghost;
+        player.flying = coopGhost;
+        player.noclip = coopGhost;
+        if (coopGhost) player.velocity.set(0, 0, 0);
+        ghostBanner.classList.toggle('hidden', !coopGhost);
+      }
+      pausedOverlay.classList.toggle('hidden', !net.paused);
+      if (net.role === 'host') hostPanel.setPaused(net.paused);
     } else {
       entities.update(dt, player.position);
       candleLights.update(dt, player.position);
@@ -723,6 +947,16 @@ async function main(): Promise<void> {
       selectedName: hotbar.selectedName,
     });
   });
+}
+
+/** Map a key code to a quiz choice index (0–3), or -1 if it isn't an answer key.
+ *  Digits/numpad only — letter keys would clash with WASD strafing + the B view toggle. */
+function choiceFromKey(code: string): number {
+  if (code === 'Digit1' || code === 'Numpad1') return 0;
+  if (code === 'Digit2' || code === 'Numpad2') return 1;
+  if (code === 'Digit3' || code === 'Numpad3') return 2;
+  if (code === 'Digit4' || code === 'Numpad4') return 3;
+  return -1;
 }
 
 /** Spiral out from origin to find a column above sea level to spawn on. */

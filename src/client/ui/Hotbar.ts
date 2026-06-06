@@ -57,6 +57,10 @@ export class Hotbar {
     return this.index;
   }
 
+  setVisible(v: boolean): void {
+    this.root.style.display = v ? '' : 'none';
+  }
+
   setIndex(i: number): void {
     if (i < 0 || i >= SLOTS) return;
     this.slotEls[this.index]?.classList.remove('active');

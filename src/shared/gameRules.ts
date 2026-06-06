@@ -2,7 +2,8 @@
 // Pure data/logic — NO Three.js / DOM. Server decides every gameplay outcome
 // from these; client only reads them for display. Tune here, nowhere else.
 
-import type { Difficulty } from './protocol';
+import type { Difficulty, ItemKind, PlayerInventory } from './protocol';
+import { Block } from './registry';
 
 // ── base / players / combat ──
 export const BASE_HP = 500;
@@ -34,7 +35,17 @@ export const ZOMBIE_SIM = {
   height: 1.8,
 } as const;
 
-export const PLAYER_RESPAWN_SEC = 0; // M3 respawns instantly; M5 adds the ghost phase
+// ── death / ghost / respawn (M5) ──
+// HP 0 → ghost spectator (free-fly, can't interact, zombies ignore). Ghosts answer
+// solo bonus questions that slightly repair the base, and respawn when the wave ends
+// with only the starting loadout (death has a real cost).
+export const GHOST_BASE_REPAIR = 15; // base HP restored by a correct ghost bonus answer
+export const GHOST_QUESTION_COOLDOWN_SEC = 8; // gap between a ghost's bonus questions
+export const GHOST_ANSWER_TIME_SEC = 15; // time a ghost has to answer a bonus question
+
+// ── anti-cheat: reject sustained flight from survival (non-host) players ──
+export const FLY_GRACE_SEC = 1.6; // how long a player may stay unsupported before we check
+export const FLY_MAX_RISE = 3; // blocks above the last grounded Y that counts as flying
 
 // ── waves ──
 export const BUILD_PHASE_SEC = 20;
@@ -81,6 +92,74 @@ export function waveConfig(wave: number, difficulty: Difficulty = 'normal'): Wav
 // ── question rewards (§0): full / reduced / none ──
 export type RewardTier = 0 | 1 | 2;
 export const REWARD_FRACTION: Record<RewardTier, number> = { 0: 0, 1: 0.5, 2: 1 };
+
+// ── survival item economy (M4) ──
+// Players are NOT in creative: they start with a sword + a small barricade stash
+// and earn more by answering questions / collecting airdrops. All effects here.
+export const STARTING_LOADOUT: PlayerInventory = {
+  swordLevel: 1,
+  potions: 1,
+  repairKits: 0,
+  barricades: 24,
+};
+
+export const SWORD_MAX_LEVEL = 4;
+/** Melee stats for a sword level (level 1 == base SWORD). */
+export function swordStats(level: number): { damage: number; knockback: number } {
+  const lv = Math.max(1, Math.min(SWORD_MAX_LEVEL, Math.floor(level)));
+  return {
+    damage: SWORD.damage + (lv - 1) * 3, // 6 → 9 → 12 → 15
+    knockback: SWORD.knockback + (lv - 1) * 1.5,
+  };
+}
+
+export const POTION_HEAL = 12; // player HP restored per potion (capped at PLAYER_HP)
+export const REPAIR_KIT_HP = 100; // base HP restored per kit (capped at BASE_HP)
+export const BARRICADE_PER_DROP = 16; // barricades granted by one airdrop crate
+export const BARRICADE_BLOCK: number = Block.StoneBricks; // the block a barricade places
+
+/** How a freshly-granted item of each kind changes an inventory (mutates in place). */
+export function grantItem(inv: PlayerInventory, kind: ItemKind): void {
+  switch (kind) {
+    case 'sword':
+      inv.swordLevel = Math.min(SWORD_MAX_LEVEL, inv.swordLevel + 1);
+      break;
+    case 'potion':
+      inv.potions += 1;
+      break;
+    case 'repairKit':
+      inv.repairKits += 1;
+      break;
+    case 'barricade':
+      inv.barricades += BARRICADE_PER_DROP;
+      break;
+  }
+}
+
+// ── airdrops ──
+export const PICKUP_RADIUS = 1.8; // distance at which a player collects a crate
+/** Relative odds an airdrop crate contains each item kind. */
+export const DROP_WEIGHTS: ReadonlyArray<{ kind: ItemKind; weight: number }> = [
+  { kind: 'barricade', weight: 4 },
+  { kind: 'potion', weight: 3 },
+  { kind: 'repairKit', weight: 2 },
+  { kind: 'sword', weight: 1 },
+];
+
+/** Crates dropped for a reward tier, given how many players are in the room. */
+export function cratesForTier(tier: RewardTier, players: number): number {
+  if (tier >= 2) return Math.max(2, players); // full: ~one each
+  if (tier === 1) return Math.max(1, Math.ceil(players / 2)); // reduced
+  return 0;
+}
+
+// ── question flow ──
+export const QUESTION_DISCONNECT_SKIP_SEC = 5; // re-pick if the called-on player drops
+
+// ── reconnect ──
+// A player who drops mid-game keeps their slot (hp/inventory/position) this long,
+// so a wifi blip + auto-reconnect resumes the same identity instead of resetting.
+export const RECONNECT_GRACE_SEC = 45;
 
 // ── networking / sim cadence (§0) ──
 export const SERVER_TICK_HZ = 20;

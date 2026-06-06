@@ -7,6 +7,22 @@ import { decode, encode, type ClientMessage, type ServerMessage } from '../../sh
 export type ServerHandler = (msg: ServerMessage) => void;
 export type StatusHandler = (connected: boolean) => void;
 
+/** A per-TAB id, kept in sessionStorage so a reload reclaims the same player slot but
+ *  separate tabs on one machine are distinct players (needed for multi-tab testing). */
+function reconnectToken(): string {
+  try {
+    const k = 'voxelcraft-mp-token';
+    let t = sessionStorage.getItem(k);
+    if (!t) {
+      t = 'tok-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      sessionStorage.setItem(k, t);
+    }
+    return t;
+  } catch {
+    return 'tok-' + Math.random().toString(36).slice(2); // storage blocked → per-connection token
+  }
+}
+
 export class Connection {
   private ws: WebSocket | null = null;
   private readonly url: string;
@@ -23,7 +39,10 @@ export class Connection {
 
   constructor(asHost: boolean) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.url = `${proto}//${location.host}/${asHost ? '?host=1' : ''}`;
+    const params = new URLSearchParams();
+    if (asHost) params.set('host', '1');
+    params.set('token', reconnectToken()); // stable per-browser id → reclaim our slot after a blip
+    this.url = `${proto}//${location.host}/?${params.toString()}`;
   }
 
   connect(): void {
@@ -51,6 +70,8 @@ export class Connection {
         this.playerId = msg.playerId;
         this.role = msg.role;
         this.code = msg.code;
+      } else if (msg.t === 'error' && msg.reason === 'kicked') {
+        this.manualClose = true; // host removed us → do not auto-reconnect
       }
       this.handlers.forEach((h) => h(msg));
     };

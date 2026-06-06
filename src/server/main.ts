@@ -76,8 +76,20 @@ const room = new Room(ROOM_CODE, SEED, JOIN_URLS.length ? JOIN_URLS : [`http://l
 
 const wss = new WebSocketServer({ server });
 wss.on('connection', (ws, req) => {
-  const wantHost = new URL(req.url ?? '/', 'http://localhost').searchParams.get('host') === '1';
-  const id = room.join(ws, wantHost);
+  const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+  const wantHost = params.get('host') === '1';
+  const token = params.get('token') ?? '';
+  if (room.isKicked(token)) {
+    // a kicked player's auto-reconnect must not reclaim a slot
+    try {
+      ws.send(encode({ t: 'error', reason: 'kicked' }));
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  const id = room.join(ws, wantHost, token);
   console.log(`[ws] ${id} connected${wantHost ? ' (host)' : ''} — ${room.playerCount} online`);
   ws.on('message', (raw) => {
     let msg: ClientMessage;

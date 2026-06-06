@@ -82,7 +82,7 @@ export class Controller {
 
     const sprint = input.isDown('ControlLeft') || input.isDown('ControlRight') || this.sprintLatched;
 
-    if (p.flying) {
+    if (p.flying || p.noclip) {
       const speed = FLY_SPEED * (sprint ? FLY_SPRINT_MULT : 1);
       p.velocity.x = this.wish.x * speed;
       p.velocity.z = this.wish.z * speed;
@@ -102,6 +102,14 @@ export class Controller {
       }
     }
 
-    moveAABB(this.world, p, dt);
+    if (p.noclip) {
+      // ghost: integrate freely, passing through terrain
+      p.position.x += p.velocity.x * dt;
+      p.position.y += p.velocity.y * dt;
+      p.position.z += p.velocity.z * dt;
+      p.onGround = false;
+    } else {
+      moveAABB(this.world, p, dt);
+    }
   }
 }

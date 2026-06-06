@@ -1,31 +1,64 @@
 // One classroom room. Lobby + authoritative arena (ServerWorld) + server-side
-// zombies & combat (M3). Simulates at SERVER_TICK_HZ and broadcasts a snapshot at
-// ~half that. Server decides every gameplay outcome; clients send intent only.
-// Pure Node — NO Three.js / DOM.
+// zombies & combat (M3) + the M4 game loop: build → wave → question, an item
+// economy (survival, not creative), airdrop crates and teacher-authored quizzes.
+// Simulates at SERVER_TICK_HZ and broadcasts a snapshot at ~half that. The server
+// decides every gameplay outcome; clients send intent only. Pure Node — NO Three.js / DOM.
 
 import { WebSocket } from 'ws';
 import {
   encode,
   type ArenaConfig,
   type ClientMessage,
+  type Difficulty,
   type GamePhase,
   type LobbyPlayer,
+  type PlayerInventory,
   type PlayerSnapshot,
   type Role,
   type ServerMessage,
 } from '../shared/protocol';
-import { arenaSpawn, ARENA } from '../shared/arena';
-import { BASE_HP, PLAYER_HP, SNAPSHOT_HZ, SERVER_TICK_HZ, SWORD } from '../shared/gameRules';
+import { arenaSpawn, ARENA, ARENA_TOP } from '../shared/arena';
+import { isSolid } from '../shared/registry';
+import {
+  BASE_HP,
+  PLAYER_HP,
+  SNAPSHOT_HZ,
+  SERVER_TICK_HZ,
+  SWORD,
+  BUILD_PHASE_SEC,
+  MAX_WAVE,
+  waveConfig,
+  swordStats,
+  STARTING_LOADOUT,
+  POTION_HEAL,
+  REPAIR_KIT_HP,
+  BARRICADE_BLOCK,
+  grantItem,
+  cratesForTier,
+  QUESTION_DISCONNECT_SKIP_SEC,
+  RECONNECT_GRACE_SEC,
+  GHOST_BASE_REPAIR,
+  GHOST_QUESTION_COOLDOWN_SEC,
+  GHOST_ANSWER_TIME_SEC,
+  FLY_GRACE_SEC,
+  FLY_MAX_RISE,
+  type RewardTier,
+} from '../shared/gameRules';
 import { ServerWorld } from './ServerWorld';
 import { ZombieAI } from './ZombieAI';
+import { Drops } from './Drops';
+import { QuestionBank, type Question } from './Questions';
 
 interface Client {
   id: string;
   ws: WebSocket;
+  token: string; // stable per-browser id, lets a reconnecting socket reclaim this slot
   name: string;
   skin: string;
   role: Role;
   joined: boolean;
+  connected: boolean;
+  disconnectedAt: number; // server elapsed time the socket dropped (for the reconnect grace)
   x: number;
   y: number;
   z: number;
@@ -34,6 +67,22 @@ interface Client {
   anim: string;
   hp: number;
   lastAttack: number;
+  inv: PlayerInventory;
+  // death / ghost (M5)
+  ghost: boolean; // hp 0 → spectating until the wave ends
+  ghostQ: { qid: number; correct: number; deadline: number } | null; // active bonus question
+  ghostQNext: number; // earliest elapsed time the next bonus question may be offered
+  // anti-fly tracking (non-host players)
+  groundY: number; // last Y at which the player was supported
+  airborneTime: number; // seconds continuously unsupported
+}
+
+interface ActiveQuestion {
+  q: Question;
+  qid: number; // unique per asking
+  targetId: string;
+  answered: boolean;
+  skipTimer: number; // counts up while the target is disconnected
 }
 
 const ARENA_CONFIG: ArenaConfig = {
@@ -70,17 +119,30 @@ export class Room {
   private readonly clients = new Map<string, Client>();
   private readonly world = new ServerWorld();
   private readonly zombies = new ZombieAI(this.world);
+  private readonly drops = new Drops();
+  private readonly bank = new QuestionBank();
   private hostId: string | null = null;
+  private readonly kickedTokens = new Set<string>(); // tokens removed by the host this session
   private seq = 0;
   private timeOfDay = 0.3;
   private baseHp = BASE_HP;
   private elapsed = 0;
   private tickCount = 0;
 
+  // M4 game state
+  private difficulty: Difficulty = 'normal';
+  private wave = 0;
+  private phaseTimer = -1; // seconds left in build/question
+  private paused = false;
+  private question: ActiveQuestion | null = null;
+  private nextQid = 1;
+  private askQueue: string[] = []; // fair rotation of who gets called on
+
   constructor(code: string, seed: number, lanUrls: string[]) {
     this.code = code;
     this.seed = seed;
     this.lanUrls = lanUrls;
+    console.log(`[room] question bank: ${this.bank.size} questions from ${this.bank.source}`);
     setInterval(() => this.tick(), Math.round(1000 / SERVER_TICK_HZ));
   }
 
@@ -88,16 +150,22 @@ export class Room {
     return this.clients.size;
   }
 
-  join(ws: WebSocket, wantHost: boolean): string {
+  /** A token the host kicked this session — its reconnects are refused. */
+  isKicked(token: string): boolean {
+    return !!token && this.kickedTokens.has(token);
+  }
+
+  join(ws: WebSocket, wantHost: boolean, token: string): string {
+    // reconnect: a dropped client with this token is still in the room → reclaim its slot
+    const existing = token ? this.findByToken(token) : undefined;
+    if (existing) return this.reattach(existing, ws, wantHost);
+
     const id = 'p' + ++this.seq;
 
+    // host role is STICKY: the first claimant keeps it. A later ?host=1 (e.g. a second
+    // browser tab) joins as a normal player; the slot only reopens when the host leaves.
     let role: Role = 'player';
-    if (wantHost) {
-      role = 'host';
-      const prev = this.hostId ? this.clients.get(this.hostId) : undefined;
-      if (prev) prev.role = 'player';
-      this.hostId = id;
-    } else if (this.hostId === null) {
+    if (this.hostId === null && (wantHost || this.clients.size === 0)) {
       role = 'host';
       this.hostId = id;
     }
@@ -105,11 +173,17 @@ export class Room {
     const spawn = arenaSpawn(this.seq);
     const client: Client = {
       id, ws, role,
+      token: token || id,
       name: role === 'host' ? 'Host' : '',
       skin: 'classic',
       joined: role === 'host',
+      connected: true,
+      disconnectedAt: 0,
       x: spawn.x, y: spawn.y, z: spawn.z, yaw: 0, pitch: 0, anim: '',
       hp: PLAYER_HP, lastAttack: 0,
+      inv: { ...STARTING_LOADOUT },
+      ghost: false, ghostQ: null, ghostQNext: 0,
+      groundY: spawn.y, airborneTime: 0,
     };
     this.clients.set(id, client);
 
@@ -122,20 +196,81 @@ export class Room {
       code: this.code,
     });
     if (role === 'host') this.sendTo(client, { t: 'hostInfo', code: this.code, urls: this.lanUrls });
-    for (const e of this.world.allEdits()) this.sendTo(client, { t: 'blockSet', ...e });
+    // A non-lobby lobby msg makes a mid-game joiner enter the arena (subscribing its
+    // NetClient). Send it FIRST so the world replay + inventory below are received.
     this.broadcastLobby();
+    for (const e of this.world.allEdits()) this.sendTo(client, { t: 'blockSet', ...e });
+    if (this.phase !== 'lobby' && role === 'player') this.sendInventory(client); // mid-game join
     return id;
   }
 
+  private findByToken(token: string): Client | undefined {
+    for (const c of this.clients.values()) if (c.token === token) return c;
+    return undefined;
+  }
+
+  private hasConnectedClients(): boolean {
+    for (const c of this.clients.values()) if (c.connected) return true;
+    return false;
+  }
+
+  /** A reconnecting socket reclaims an existing slot (keeps hp/inventory/position). */
+  private reattach(c: Client, ws: WebSocket, _wantHost: boolean): string {
+    c.ws = ws;
+    c.connected = true;
+    c.disconnectedAt = 0;
+    c.airborneTime = 0;
+    c.groundY = c.y;
+    // role is sticky: a reconnecting host reclaims its slot; a reconnecting player stays a player
+    if (c.role === 'host') this.hostId = c.id;
+    this.sendTo(c, {
+      t: 'welcome',
+      playerId: c.id,
+      seed: this.seed,
+      arena: { ...ARENA_CONFIG, seed: this.seed },
+      role: c.role,
+      code: this.code,
+    });
+    if (c.role === 'host') this.sendTo(c, { t: 'hostInfo', code: this.code, urls: this.lanUrls });
+    this.broadcastLobby();
+    for (const e of this.world.allEdits()) this.sendTo(c, { t: 'blockSet', ...e });
+    if (this.phase !== 'lobby' && c.role === 'player') this.sendInventory(c);
+    return c.id;
+  }
+
+  /** A socket closed. Keep a joined slot (host or player) during a live game so a
+   *  reconnect can reclaim its id/role/hp/inventory; prune it after the grace window. */
   leave(id: string): void {
-    if (!this.clients.delete(id)) return;
-    if (this.hostId === id) this.hostId = null;
+    const c = this.clients.get(id);
+    if (!c) return;
+    if (c.joined && this.inGame()) {
+      c.connected = false;
+      c.disconnectedAt = this.elapsed; // pruned after RECONNECT_GRACE_SEC if it never returns
+    } else {
+      this.clients.delete(id);
+      if (this.hostId === id) this.hostId = null;
+    }
+    if (!this.hasConnectedClients()) this.resetToLobby(); // everyone really gone → fresh session
     this.broadcastLobby();
   }
 
   handle(id: string, msg: ClientMessage): void {
     const c = this.clients.get(id);
     if (!c) return;
+    c.connected = true;
+    // while the host has paused, ignore world/combat intents (host controls + chat still flow)
+    if (this.paused) {
+      if (
+        msg.t === 'move' ||
+        msg.t === 'break' ||
+        msg.t === 'place' ||
+        msg.t === 'attack' ||
+        msg.t === 'useItem' ||
+        msg.t === 'pickupDrop'
+      ) {
+        return;
+      }
+    }
     switch (msg.t) {
       case 'join': {
         if (this.code && msg.code !== this.code) {
@@ -146,36 +281,70 @@ export class Room {
         c.skin = typeof msg.skin === 'string' ? msg.skin : 'classic';
         c.joined = true;
         this.broadcastLobby();
+        if (this.phase !== 'lobby' && c.role === 'player') this.sendInventory(c);
         break;
       }
       case 'move': {
-        if (!c.joined || !Array.isArray(msg.pos)) return;
-        c.x = msg.pos[0];
-        c.y = msg.pos[1];
-        c.z = msg.pos[2];
+        // never trust the client: reject malformed / non-finite coords (NaN would
+        // poison zombie targeting + the sword range check)
+        if (!c.joined || !Array.isArray(msg.pos) || msg.pos.length < 3) return;
+        if (!msg.pos.every(Number.isFinite) || !Number.isFinite(msg.yaw) || !Number.isFinite(msg.pitch)) return;
+        c.x = msg.pos[0]!;
+        c.y = msg.pos[1]!;
+        c.z = msg.pos[2]!;
         c.yaw = msg.yaw;
         c.pitch = msg.pitch;
         c.anim = typeof msg.anim === 'string' ? msg.anim : '';
         break;
       }
       case 'attack': {
-        if (!c.joined || c.role === 'host' || this.phase === 'lobby' || c.hp <= 0) return;
+        if (!c.joined || c.role === 'host' || this.phase !== 'wave' || c.hp <= 0) return;
         if (this.elapsed - c.lastAttack < SWORD.cooldownSec) return; // anti-spam: gate the swing rate
         c.lastAttack = this.elapsed;
-        const res = this.zombies.attack(msg.targetId, c.x, c.z, SWORD.damage, SWORD.knockback, SWORD.reach);
+        const s = swordStats(c.inv.swordLevel);
+        const res = this.zombies.attack(msg.targetId, c.x, c.z, s.damage, s.knockback, SWORD.reach);
         if (res !== 'miss') this.broadcast({ t: 'event', kind: res, data: { id: msg.targetId, by: c.id } });
         break;
       }
       case 'break': {
-        if (!c.joined || this.phase === 'lobby') return;
+        if (!c.joined || c.ghost || !this.inGame()) return; // ghosts can't interact
         const set = this.world.tryBreak(msg.x, msg.y, msg.z);
         if (set) this.broadcast({ t: 'blockSet', ...set });
         break;
       }
       case 'place': {
-        if (!c.joined || this.phase === 'lobby') return;
-        const set = this.world.tryPlace(msg.x, msg.y, msg.z, msg.id);
-        if (set) this.broadcast({ t: 'blockSet', ...set });
+        if (!c.joined || c.ghost || !this.inGame()) return;
+        if (c.role === 'host') {
+          const set = this.world.tryPlace(msg.x, msg.y, msg.z, msg.id); // host = creative: any placeable block, unlimited
+          if (set) this.broadcast({ t: 'blockSet', ...set });
+        } else {
+          if (c.inv.barricades <= 0) return; // survival: out of blocks
+          const set = this.world.tryPlace(msg.x, msg.y, msg.z, BARRICADE_BLOCK); // server forces the barricade block
+          if (set) {
+            c.inv.barricades--;
+            this.sendInventory(c);
+            this.broadcast({ t: 'blockSet', ...set });
+          }
+        }
+        break;
+      }
+      case 'useItem': {
+        if (!c.joined || c.role === 'host' || c.ghost || !this.inGame()) return;
+        this.useItem(c, msg.item);
+        break;
+      }
+      case 'answer': {
+        this.handleAnswer(c, msg.questionId, msg.choice);
+        break;
+      }
+      case 'pickupDrop': {
+        if (!c.joined || c.role === 'host' || c.ghost) return;
+        const kind = this.drops.collect(msg.dropId, c.x, c.y, c.z);
+        if (kind) {
+          grantItem(c.inv, kind);
+          this.sendInventory(c);
+          this.broadcast({ t: 'event', kind: 'pickup', data: { dropId: msg.dropId, by: c.id, item: kind } });
+        }
         break;
       }
       case 'chat': {
@@ -187,62 +356,405 @@ export class Room {
         this.sendTo(c, { t: 'pong', ts: msg.ts });
         break;
       case 'host:start':
-        if (c.role === 'host' && this.phase === 'lobby') {
-          this.phase = 'build';
-          this.baseHp = BASE_HP;
-          this.zombies.reset();
-          for (const cl of this.clients.values()) cl.hp = PLAYER_HP;
+        if (c.role === 'host' && (this.phase === 'lobby' || this.phase === 'ended')) this.startGame();
+        break;
+      case 'host:difficulty':
+        if (c.role === 'host' && (this.phase === 'lobby' || this.phase === 'build')) {
+          if (msg.difficulty === 'easy' || msg.difficulty === 'normal' || msg.difficulty === 'hard') {
+            this.difficulty = msg.difficulty;
+          }
+        }
+        break;
+      case 'host:pause':
+        if (c.role === 'host' && this.inGame()) {
+          this.paused = !this.paused;
+          this.broadcast({ t: 'event', kind: 'paused', data: { paused: this.paused } });
+        }
+        break;
+      case 'host:skip':
+        if (c.role === 'host') this.hostSkip();
+        break;
+      case 'host:end':
+        if (c.role === 'host' && this.phase !== 'lobby') this.endGame(false);
+        break;
+      case 'host:kick': {
+        if (c.role !== 'host') return;
+        const victim = this.clients.get(msg.playerId);
+        if (victim && victim.role !== 'host') {
+          if (victim.token) this.kickedTokens.add(victim.token); // block the auto-reconnect from reclaiming the slot
+          this.sendTo(victim, { t: 'error', reason: 'kicked' });
+          try {
+            victim.ws.close();
+          } catch {
+            /* ignore */
+          }
+          this.clients.delete(victim.id); // permanent removal, regardless of phase (NOT leave(), which keeps the slot mid-game)
+          if (!this.hasConnectedClients()) this.resetToLobby();
           this.broadcastLobby();
         }
         break;
+      }
       default:
         break;
     }
   }
 
+  // ── phase machine ──
+  private inGame(): boolean {
+    return this.phase === 'build' || this.phase === 'wave' || this.phase === 'question';
+  }
+
+  private startGame(): void {
+    this.baseHp = BASE_HP;
+    this.zombies.reset();
+    this.drops.clear();
+    this.question = null;
+    this.askQueue = [];
+    this.wave = 1;
+    for (const c of this.clients.values()) {
+      c.hp = PLAYER_HP;
+      c.inv = { ...STARTING_LOADOUT };
+      c.ghost = false; // a new game un-ghosts anyone who was dead when the last one ended
+      c.ghostQ = null;
+      c.ghostQNext = 0;
+      c.airborneTime = 0;
+      c.groundY = c.y;
+    }
+    this.enterBuild();
+    this.broadcastLobby(); // lobby(build) makes clients build their NetClient (subscribing it)…
+    for (const c of this.clients.values()) if (c.role === 'player') this.sendInventory(c); // …then inventory lands
+  }
+
+  private enterBuild(): void {
+    this.phase = 'build';
+    this.phaseTimer = BUILD_PHASE_SEC;
+    this.broadcast({ t: 'event', kind: 'buildStart', data: { wave: this.wave } });
+  }
+
+  private startWave(): void {
+    this.phase = 'wave';
+    this.phaseTimer = -1;
+    const cfg = waveConfig(this.wave, this.difficulty);
+    this.zombies.beginWave(cfg.count, cfg.hp, cfg.speed);
+    this.broadcast({ t: 'event', kind: 'waveStart', data: { wave: this.wave, count: cfg.count } });
+  }
+
+  /** Wave cleared → call on one player to answer for a team reward. */
+  private startQuestion(): void {
+    const targetId = this.nextTarget();
+    const q = this.bank.pick(waveConfig(this.wave, this.difficulty).level);
+    if (!targetId || !q) {
+      // nobody to ask (or empty bank): hand out a reduced reward and move on
+      this.resolveQuestion(false, null, q);
+      return;
+    }
+    const target = this.clients.get(targetId)!;
+    const cfg = waveConfig(this.wave, this.difficulty);
+    this.phase = 'question';
+    this.phaseTimer = cfg.answerTimeSec;
+    this.question = { q, qid: this.nextQid++, targetId, answered: false, skipTimer: 0 };
+    this.broadcast({
+      t: 'question',
+      id: this.question.qid,
+      text: q.text,
+      choices: q.choices,
+      answerTime: cfg.answerTimeSec,
+      targetPlayerId: targetId,
+      targetName: target.name,
+      bonus: false,
+    });
+  }
+
+  private handleAnswer(c: Client, qid: number, choice: number): void {
+    // a ghost's solo bonus question (repairs the base)
+    if (c.ghostQ && c.ghostQ.qid === qid) {
+      this.resolveGhostQuestion(c, choice === c.ghostQ.correct);
+      return;
+    }
+    // the team between-wave question
+    const aq = this.question;
+    if (!aq || aq.answered || aq.qid !== qid || aq.targetId !== c.id) return;
+    aq.answered = true;
+    const correct = choice === aq.q.correct;
+    this.resolveQuestion(correct, c.name, aq.q);
+  }
+
+  private resolveGhostQuestion(c: Client, correct: boolean): void {
+    const gq = c.ghostQ;
+    if (!gq) return;
+    if (correct) this.baseHp = Math.min(BASE_HP, this.baseHp + GHOST_BASE_REPAIR);
+    this.sendTo(c, {
+      t: 'questionResult',
+      questionId: gq.qid,
+      correct,
+      correctChoice: gq.correct,
+      rewardTier: correct ? 2 : 0,
+      answeredBy: correct ? c.name : null,
+      bonus: true,
+    });
+    c.ghostQ = null;
+    c.ghostQNext = this.elapsed + GHOST_QUESTION_COOLDOWN_SEC;
+  }
+
+  /** While dead, ghosts get solo bonus questions; a correct answer repairs the base a little. */
+  private offerGhostQuestions(): void {
+    for (const c of this.clients.values()) {
+      if (!c.ghost || !c.connected || c.role !== 'player') continue;
+      if (c.ghostQ) {
+        if (this.elapsed > c.ghostQ.deadline) this.resolveGhostQuestion(c, false); // timed out
+        continue;
+      }
+      if (this.elapsed < c.ghostQNext) continue;
+      const q = this.bank.pick('easy');
+      if (!q) {
+        c.ghostQNext = this.elapsed + GHOST_QUESTION_COOLDOWN_SEC;
+        continue;
+      }
+      const qid = this.nextQid++;
+      c.ghostQ = { qid, correct: q.correct, deadline: this.elapsed + GHOST_ANSWER_TIME_SEC };
+      this.sendTo(c, {
+        t: 'question',
+        id: qid,
+        text: q.text,
+        choices: q.choices,
+        answerTime: GHOST_ANSWER_TIME_SEC,
+        targetPlayerId: c.id,
+        targetName: c.name,
+        bonus: true,
+      });
+    }
+  }
+
+  /** Bring every ghost back to life (starting loadout only — death has a cost). */
+  private respawnGhosts(): void {
+    for (const c of this.clients.values()) {
+      if (!c.ghost) continue;
+      c.ghost = false;
+      c.ghostQ = null;
+      c.hp = PLAYER_HP;
+      c.inv = { ...STARTING_LOADOUT };
+      const sp = arenaSpawn(Number(c.id.replace(/\D/g, '')) || 1);
+      c.x = sp.x;
+      c.y = sp.y;
+      c.z = sp.z;
+      c.groundY = sp.y;
+      c.airborneTime = 0;
+      this.sendTo(c, { t: 'correction', pos: [sp.x, sp.y, sp.z] });
+      if (c.connected) this.sendInventory(c);
+      this.broadcast({ t: 'event', kind: 'respawn', data: { id: c.id } });
+    }
+  }
+
+  private resolveQuestion(correct: boolean, answeredBy: string | null, q: Question | null): void {
+    const tier: RewardTier = correct ? 2 : 1; // full on a correct answer, reduced otherwise
+    if (q) {
+      this.broadcast({
+        t: 'questionResult',
+        questionId: this.question?.qid ?? -1,
+        correct,
+        correctChoice: q.correct,
+        rewardTier: tier,
+        answeredBy,
+        bonus: false,
+      });
+    }
+    const players = [...this.clients.values()].filter((c) => c.joined && c.connected && c.role === 'player').length;
+    const crates = cratesForTier(tier, Math.max(1, players));
+    if (crates > 0) this.drops.spawnBatch(crates);
+    this.question = null;
+    this.advanceRound();
+  }
+
+  private advanceRound(): void {
+    this.wave++;
+    if (this.wave > MAX_WAVE) this.endGame(true);
+    else this.enterBuild();
+  }
+
+  private endGame(victory: boolean): void {
+    this.phase = 'ended';
+    this.phaseTimer = -1;
+    this.zombies.reset();
+    this.drops.clear();
+    this.question = null;
+    this.broadcast({ t: 'gameOver', stats: { victory, wave: this.wave } });
+    this.broadcastLobby();
+  }
+
+  /** Back to a clean lobby (room emptied) — drops the game state, edits and any stale slots. */
+  private resetToLobby(): void {
+    this.phase = 'lobby';
+    this.wave = 0;
+    this.phaseTimer = -1;
+    this.paused = false;
+    this.baseHp = BASE_HP;
+    this.zombies.reset();
+    this.drops.clear();
+    this.question = null;
+    this.askQueue = [];
+    this.world.clear();
+    this.clients.clear(); // drop any kept-disconnected slots — nobody live remains
+    this.kickedTokens.clear(); // fresh session → kicked players may rejoin
+    this.hostId = null;
+  }
+
+  /** Remove players who dropped and never reconnected within the grace window. */
+  private pruneStaleClients(): void {
+    let changed = false;
+    for (const c of [...this.clients.values()]) {
+      if (!c.connected && this.elapsed - c.disconnectedAt > RECONNECT_GRACE_SEC) {
+        this.clients.delete(c.id);
+        if (this.hostId === c.id) this.hostId = null;
+        changed = true;
+      }
+    }
+    if (changed) {
+      if (!this.hasConnectedClients()) this.resetToLobby();
+      this.broadcastLobby();
+    }
+  }
+
+  private hostSkip(): void {
+    if (this.phase === 'build') this.startWave();
+    else if (this.phase === 'wave') {
+      this.zombies.reset();
+      this.respawnGhosts(); // skipping a wave ends it → ghosts come back, same as a natural clear
+      this.startQuestion();
+    } else if (this.phase === 'question') {
+      this.resolveQuestion(false, null, this.question?.q ?? null);
+    }
+  }
+
+  /** Next player to be called on (fair rotation: nobody twice until all have gone). */
+  private nextTarget(): string | null {
+    const eligible = [...this.clients.values()].filter((c) => c.joined && c.role === 'player' && c.connected);
+    if (eligible.length === 0) return null;
+    const ids = new Set(eligible.map((c) => c.id));
+    this.askQueue = this.askQueue.filter((id) => ids.has(id));
+    if (this.askQueue.length === 0) this.askQueue = eligible.map((c) => c.id);
+    return this.askQueue.shift() ?? null;
+  }
+
+  private useItem(c: Client, item: 'potion' | 'repairKit'): void {
+    if (item === 'potion') {
+      if (c.inv.potions <= 0 || c.hp >= PLAYER_HP) return;
+      c.inv.potions--;
+      c.hp = Math.min(PLAYER_HP, c.hp + POTION_HEAL);
+      this.sendInventory(c);
+      this.broadcast({ t: 'event', kind: 'heal', data: { by: c.id } });
+    } else {
+      if (c.inv.repairKits <= 0 || this.baseHp >= BASE_HP) return;
+      c.inv.repairKits--;
+      this.baseHp = Math.min(BASE_HP, this.baseHp + REPAIR_KIT_HP);
+      this.sendInventory(c);
+      this.broadcast({ t: 'event', kind: 'baseRepair', data: { by: c.id } });
+    }
+  }
+
   // ── simulation tick (SERVER_TICK_HZ) ──
   private tick(): void {
-    if (this.phase === 'lobby' || this.clients.size === 0) return;
-    this.elapsed += TICK_DT;
-    this.timeOfDay = (this.timeOfDay + TICK_DT / DAY_LENGTH_SEC) % 1;
-
-    const targets: { id: string; x: number; y: number; z: number }[] = [];
-    for (const c of this.clients.values()) {
-      if (c.joined && c.role === 'player' && c.hp > 0) targets.push({ id: c.id, x: c.x, y: c.y, z: c.z });
+    this.pruneStaleClients(); // expire players who dropped and never came back
+    if (this.phase === 'lobby' || this.phase === 'ended' || this.clients.size === 0) return;
+    if (!this.paused) {
+      this.elapsed += TICK_DT;
+      this.timeOfDay = (this.timeOfDay + TICK_DT / DAY_LENGTH_SEC) % 1;
+      this.stepPhase(TICK_DT);
+      this.enforceNoFly(TICK_DT); // reject sustained flight from survival players
     }
-    this.zombies.step(
-      TICK_DT,
-      targets,
-      this.elapsed,
-      (pid, dmg) => this.damagePlayer(pid, dmg),
-      (dmg) => {
-        this.baseHp = Math.max(0, this.baseHp - dmg);
-      },
-    );
-
     if (++this.tickCount % SNAPSHOT_EVERY === 0) this.broadcastSnapshot();
+  }
+
+  private stepPhase(dt: number): void {
+    if (this.phase === 'build') {
+      this.phaseTimer -= dt;
+      if (this.phaseTimer <= 0) this.startWave();
+    } else if (this.phase === 'wave') {
+      const targets: { id: string; x: number; y: number; z: number }[] = [];
+      for (const c of this.clients.values()) {
+        if (c.joined && c.role === 'player' && c.hp > 0) targets.push({ id: c.id, x: c.x, y: c.y, z: c.z });
+      }
+      this.zombies.step(
+        dt,
+        targets,
+        this.elapsed,
+        (pid, dmg) => this.damagePlayer(pid, dmg),
+        (dmg) => this.damageBase(dmg),
+      );
+      this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
+      if (this.zombies.cleared) {
+        this.respawnGhosts(); // the wave ended → everyone comes back (starting loadout)
+        this.startQuestion();
+      }
+    } else if (this.phase === 'question') {
+      const aq = this.question;
+      if (!aq) return;
+      const target = this.clients.get(aq.targetId);
+      if (!target || !target.connected) {
+        aq.skipTimer += dt;
+        if (aq.skipTimer >= QUESTION_DISCONNECT_SKIP_SEC) this.startQuestion(); // re-pick someone else
+        return;
+      }
+      this.phaseTimer -= dt;
+      if (this.phaseTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out → reduced reward
+    }
+  }
+
+  private damageBase(dmg: number): void {
+    this.baseHp = Math.max(0, this.baseHp - dmg);
+    if (this.baseHp <= 0) this.endGame(false);
   }
 
   private damagePlayer(pid: string, dmg: number): void {
     const c = this.clients.get(pid);
-    if (!c || c.hp <= 0) return;
-    c.hp -= dmg;
+    if (!c || c.role === 'host' || c.ghost || c.hp <= 0) return; // host is immortal; ghosts are already down
+    c.hp = Math.max(0, c.hp - dmg);
     if (c.hp <= 0) {
-      // M3: instant respawn at the spawn ring (M5 adds the ghost phase)
-      c.hp = PLAYER_HP;
-      const sp = arenaSpawn(Number(pid.replace(/\D/g, '')) || 1);
-      c.x = sp.x;
-      c.y = sp.y;
-      c.z = sp.z;
-      this.sendTo(c, { t: 'correction', pos: [sp.x, sp.y, sp.z] });
-      this.broadcast({ t: 'event', kind: 'respawn', data: { id: pid } });
+      // death → ghost spectator until the wave ends (no instant respawn)
+      c.ghost = true;
+      c.ghostQ = null;
+      c.ghostQNext = this.elapsed + 1.5; // first bonus question shortly after death
+      this.broadcast({ t: 'event', kind: 'death', data: { id: pid } });
     }
+  }
+
+  /** Server-side anti-fly: a survival player who stays airborne and high for too long
+   *  is rubber-banded back to their last grounded position (catches a modified client). */
+  private enforceNoFly(dt: number): void {
+    for (const c of this.clients.values()) {
+      if (!c.joined || !c.connected || c.role === 'host' || c.ghost || c.hp <= 0) continue;
+      if (this.isSupported(c)) {
+        c.groundY = c.y;
+        c.airborneTime = 0;
+      } else {
+        c.airborneTime += dt;
+        if (c.airborneTime > FLY_GRACE_SEC && c.y - c.groundY > FLY_MAX_RISE) {
+          c.y = c.groundY;
+          c.airborneTime = 0;
+          this.sendTo(c, { t: 'correction', pos: [c.x, c.groundY, c.z] });
+          this.broadcast({ t: 'event', kind: 'antifly', data: { id: c.id } });
+        }
+      }
+    }
+  }
+
+  /** Is there a solid block directly under the player's feet (any AABB corner)? */
+  private isSupported(c: Client): boolean {
+    const fy = Math.floor(c.y - 0.1);
+    if (fy < 0) return true; // below the world → don't false-flag
+    if (fy >= ARENA_TOP) return false; // above the wall: nothing solid can be there → flying
+    const hw = 0.3;
+    for (const dx of [-hw, hw]) {
+      for (const dz of [-hw, hw]) {
+        if (isSolid(this.world.getBlock(Math.floor(c.x + dx), fy, Math.floor(c.z + dz)))) return true;
+      }
+    }
+    return false;
   }
 
   private playerSnapshots(): PlayerSnapshot[] {
     const out: PlayerSnapshot[] = [];
     for (const c of this.clients.values()) {
-      if (!c.joined) continue;
+      if (!c.joined || !c.connected) continue; // disconnected players are hidden until they reconnect
       out.push({
         id: c.id,
         pos: [c.x, c.y, c.z],
@@ -250,7 +762,7 @@ export class Room {
         pitch: c.pitch,
         hp: c.hp,
         role: c.role,
-        dead: c.hp <= 0,
+        dead: c.ghost,
         anim: c.anim,
       });
     }
@@ -262,10 +774,12 @@ export class Room {
       t: 'snapshot',
       players: this.playerSnapshots(),
       zombies: this.zombies.snapshot(),
-      drops: [],
+      drops: this.drops.snapshot(),
       baseHp: this.baseHp,
-      wave: 0,
+      wave: this.wave,
       phase: this.phase,
+      phaseTimer: this.phase === 'build' || this.phase === 'question' ? Math.max(0, this.phaseTimer) : -1,
+      paused: this.paused,
       timeOfDay: this.timeOfDay,
     });
   }
@@ -273,13 +787,17 @@ export class Room {
   private lobbyPlayers(): LobbyPlayer[] {
     const out: LobbyPlayer[] = [];
     for (const c of this.clients.values()) {
-      if (c.joined) out.push({ id: c.id, name: c.name, skin: c.skin, role: c.role, ready: true });
+      if (c.joined && c.connected) out.push({ id: c.id, name: c.name, skin: c.skin, role: c.role, ready: true });
     }
     return out;
   }
 
   private broadcastLobby(): void {
     this.broadcast({ t: 'lobby', players: this.lobbyPlayers(), phase: this.phase });
+  }
+
+  private sendInventory(c: Client): void {
+    this.sendTo(c, { t: 'inventory', inv: { ...c.inv } });
   }
 
   private broadcast(msg: ServerMessage): void {

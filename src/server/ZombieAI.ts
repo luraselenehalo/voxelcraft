@@ -13,6 +13,7 @@ interface Zombie extends AABBBody {
   id: number;
   yaw: number;
   hp: number;
+  speed: number; // blocks/sec for this wave
   lastAttack: number;
   kx: number; // knockback velocity (decays)
   kz: number;
@@ -32,11 +33,33 @@ export class ZombieAI {
   private readonly zombies = new Map<number, Zombie>();
   private nextId = 1;
   private spawnTimer = 1;
+  // current wave parameters (set by beginWave)
+  private toSpawn = 0;
+  private waveHp: number = ZOMBIE_SIM.hp;
+  private waveSpeed: number = ZOMBIE_SIM.speed;
 
   constructor(private readonly world: ServerWorld) {}
 
   get count(): number {
     return this.zombies.size;
+  }
+
+  /** Zombies still waiting to enter this wave. */
+  get pending(): number {
+    return this.toSpawn;
+  }
+
+  /** True once every zombie of the current wave has spawned and been killed. */
+  get cleared(): boolean {
+    return this.toSpawn === 0 && this.zombies.size === 0;
+  }
+
+  /** Begin a wave: `count` zombies will trickle in, each with `hp`/`speed`. */
+  beginWave(count: number, hp: number, speed: number): void {
+    this.toSpawn = Math.max(0, Math.floor(count));
+    this.waveHp = hp;
+    this.waveSpeed = speed;
+    this.spawnTimer = 0.5;
   }
 
   /** A random spot near the perimeter, on top of the ground. */
@@ -59,7 +82,8 @@ export class ZombieAI {
       height: ZOMBIE_SIM.height,
       onGround: false,
       yaw: 0,
-      hp: ZOMBIE_SIM.hp,
+      hp: this.waveHp,
+      speed: this.waveSpeed,
       lastAttack: 0,
       kx: 0,
       kz: 0,
@@ -77,9 +101,11 @@ export class ZombieAI {
     onPlayerHit: (playerId: string, dmg: number) => void,
     onBaseHit: (dmg: number) => void,
   ): void {
+    // trickle the wave in, capped at maxAlive concurrent
     this.spawnTimer -= dt;
-    if (this.zombies.size < ZOMBIE_SIM.maxAlive && this.spawnTimer <= 0) {
+    if (this.toSpawn > 0 && this.zombies.size < ZOMBIE_SIM.maxAlive && this.spawnTimer <= 0) {
       this.spawnTimer = ZOMBIE_SIM.spawnIntervalSec;
+      this.toSpawn--;
       this.spawn();
     }
 
@@ -109,8 +135,8 @@ export class ZombieAI {
       const reach = tpid === null ? ZOMBIE_SIM.baseAttackRange : ZOMBIE_SIM.attackRange;
       const moving = dist > reach * 0.9;
 
-      z.velocity.x = (moving ? (dx / dist) * ZOMBIE_SIM.speed : 0) + z.kx;
-      z.velocity.z = (moving ? (dz / dist) * ZOMBIE_SIM.speed : 0) + z.kz;
+      z.velocity.x = (moving ? (dx / dist) * z.speed : 0) + z.kx;
+      z.velocity.z = (moving ? (dz / dist) * z.speed : 0) + z.kz;
       z.velocity.y -= GRAVITY * dt;
       z.kx *= 0.85;
       z.kz *= 0.85;
@@ -152,6 +178,7 @@ export class ZombieAI {
 
   reset(): void {
     this.zombies.clear();
+    this.toSpawn = 0;
   }
 
   snapshot(): ZombieSnapshot[] {

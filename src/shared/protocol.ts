@@ -5,6 +5,22 @@ export type Role = 'host' | 'player';
 export type GamePhase = 'lobby' | 'build' | 'wave' | 'question' | 'ended';
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
+/** The four airdrop / reward item kinds (M4). Also used as DropSnapshot.kind. */
+export type ItemKind = 'sword' | 'potion' | 'repairKit' | 'barricade';
+
+/** A player's survival loadout (server-authoritative; sent privately to its owner). */
+export interface PlayerInventory {
+  swordLevel: number; // 1.. — scales melee damage / knockback
+  potions: number; // heal own HP
+  repairKits: number; // restore base HP
+  barricades: number; // placeable defence blocks (each place consumes one)
+}
+
+export interface GameOverStats {
+  victory: boolean;
+  wave: number;
+}
+
 export interface ArenaConfig {
   seed: number;
   size: number;
@@ -54,6 +70,7 @@ export type ClientMessage =
   | { t: 'attack'; targetId: number }
   | { t: 'answer'; questionId: number; choice: number }
   | { t: 'pickupDrop'; dropId: number }
+  | { t: 'useItem'; item: 'potion' | 'repairKit' }
   | { t: 'chat'; text: string }
   | { t: 'ping'; ts: number }
   | { t: 'host:start' }
@@ -74,15 +91,35 @@ export type ServerMessage =
       zombies: ZombieSnapshot[];
       drops: DropSnapshot[];
       baseHp: number;
-      wave: number;
+      wave: number; // current round (1..MAX_WAVE; 0 in lobby)
       phase: GamePhase;
+      phaseTimer: number; // seconds left in build/question (-1 when not counting down)
+      paused: boolean; // host paused the simulation
       timeOfDay: number;
     }
   | { t: 'blockSet'; x: number; y: number; z: number; id: number }
+  | { t: 'inventory'; inv: PlayerInventory } // private: sent to the owning player when it changes
   | { t: 'event'; kind: string; data?: unknown }
-  | { t: 'question'; id: number; text: string; choices: string[]; deadline: number; targetPlayerId: string | null }
-  | { t: 'questionResult'; correct: boolean; rewardTier: number; answeredBy: string | null }
-  | { t: 'gameOver'; stats: unknown }
+  | {
+      t: 'question';
+      id: number;
+      text: string;
+      choices: string[];
+      answerTime: number; // seconds the called-on player has to answer
+      targetPlayerId: string; // the one player who may answer (fair rotation)
+      targetName: string;
+      bonus: boolean; // true = a ghost's solo bonus question (repairs the base), not the team quiz
+    }
+  | {
+      t: 'questionResult';
+      questionId: number;
+      correct: boolean;
+      correctChoice: number;
+      rewardTier: number;
+      answeredBy: string | null; // name of the player who answered, or null on timeout
+      bonus: boolean;
+    }
+  | { t: 'gameOver'; stats: GameOverStats }
   | { t: 'correction'; pos: [number, number, number] }
   | { t: 'chat'; from: string; text: string }
   | { t: 'pong'; ts: number }

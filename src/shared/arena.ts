@@ -64,3 +64,10 @@ export function arenaSpawn(index: number): { x: number; y: number; z: number } {
 export function placeableInArena(id: number): boolean {
   return id > Block.Air && id !== Block.Bedrock;
 }
+
+/** The central base pad + glowstone beacon — players must not be able to mine them. */
+export function isProtectedArenaBlock(x: number, y: number, z: number): boolean {
+  if (Math.abs(x) > ARENA.baseRadius || Math.abs(z) > ARENA.baseRadius) return false;
+  const b = arenaBlockAt(x, y, z);
+  return b === Block.StoneBricks || b === Block.Glowstone;
+}

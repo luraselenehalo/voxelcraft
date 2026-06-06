@@ -56,7 +56,7 @@ export class RemotePlayers {
   onSnapshot(players: PlayerSnapshot[], selfId: string, nowMs: number): void {
     const seen = new Set<string>();
     for (const p of players) {
-      if (p.id === selfId) continue;
+      if (p.id === selfId || p.dead) continue; // self + ghosts (dead) are not rendered
       seen.add(p.id);
       let r = this.map.get(p.id);
       if (!r) r = this.create(p.id);
