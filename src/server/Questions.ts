@@ -8,7 +8,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { QuestionLevel } from '../shared/gameRules';
 
 export type CsvDifficulty = 'easy' | 'medium' | 'hard';
@@ -20,8 +19,6 @@ export interface Question {
   correct: number; // 0..3
   difficulty: CsvDifficulty;
 }
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /** Parse one CSV line into fields, honouring "quoted, fields" and "" escapes. */
 function parseLine(line: string): string[] {
@@ -131,16 +128,19 @@ export class QuestionBank {
 }
 
 function readBankText(): { text: string; source: string } {
-  const custom = path.resolve(process.cwd(), 'questions.csv');
-  try {
-    if (fs.existsSync(custom)) return { text: fs.readFileSync(custom, 'utf8'), source: custom };
-  } catch {
-    /* fall through to the bundled sample */
+  // Prefer a teacher-supplied questions.csv next to the host (cwd), then bundled samples.
+  // All cwd-relative (no import.meta.url) so it survives bundling into the exe.
+  const candidates = [
+    path.resolve(process.cwd(), 'questions.csv'), // packaged: editable file beside the exe
+    path.resolve(process.cwd(), 'src/server/questions.sample.csv'), // dev: run from project root
+    path.resolve(process.cwd(), 'questions.sample.csv'),
+  ];
+  for (const file of candidates) {
+    try {
+      if (fs.existsSync(file)) return { text: fs.readFileSync(file, 'utf8'), source: file };
+    } catch {
+      /* keep looking */
+    }
   }
-  const sample = path.resolve(HERE, 'questions.sample.csv');
-  try {
-    return { text: fs.readFileSync(sample, 'utf8'), source: sample };
-  } catch {
-    return { text: '', source: '(none)' };
-  }
+  return { text: '', source: '(none)' };
 }

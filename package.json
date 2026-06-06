@@ -8,7 +8,9 @@
     "build": "tsc --noEmit && tsc -p tsconfig.server.json && vite build",
     "preview": "vite preview",
     "server": "tsx src/server/main.ts",
-    "dev:mp": "npm run build && tsx src/server/main.ts"
+    "dev:mp": "npm run build && tsx src/server/main.ts",
+    "build:host": "npm run build && node scripts/build-host.mjs --no-exe",
+    "build:host:exe": "npm run build && node scripts/build-host.mjs --exe"
   },
   "dependencies": {
     "idb": "^8.0.0",
@@ -22,6 +24,8 @@
     "@types/qrcode": "^1.5.5",
     "@types/three": "^0.160.0",
     "@types/ws": "^8.5.12",
+    "esbuild": "^0.21.5",
+    "postject": "^1.0.0-alpha.6",
     "tsx": "^4.19.2",
     "typescript": "^5.4.5",
     "vite": "^5.4.10"

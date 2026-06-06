@@ -4,6 +4,8 @@
 // Simulates at SERVER_TICK_HZ and broadcasts a snapshot at ~half that. The server
 // decides every gameplay outcome; clients send intent only. Pure Node — NO Three.js / DOM.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import {
   encode,
@@ -75,6 +77,11 @@ interface Client {
   // anti-fly tracking (non-host players)
   groundY: number; // last Y at which the player was supported
   airborneTime: number; // seconds continuously unsupported
+  // teacher stats (exported to CSV at game end)
+  statQAsked: number;
+  statQCorrect: number;
+  statKills: number;
+  statDeaths: number;
 }
 
 interface ActiveQuestion {
@@ -184,6 +191,7 @@ export class Room {
       inv: { ...STARTING_LOADOUT },
       ghost: false, ghostQ: null, ghostQNext: 0,
       groundY: spawn.y, airborneTime: 0,
+      statQAsked: 0, statQCorrect: 0, statKills: 0, statDeaths: 0,
     };
     this.clients.set(id, client);
 
@@ -303,6 +311,7 @@ export class Room {
         c.lastAttack = this.elapsed;
         const s = swordStats(c.inv.swordLevel);
         const res = this.zombies.attack(msg.targetId, c.x, c.z, s.damage, s.knockback, SWORD.reach);
+        if (res === 'kill') c.statKills++;
         if (res !== 'miss') this.broadcast({ t: 'event', kind: res, data: { id: msg.targetId, by: c.id } });
         break;
       }
@@ -419,6 +428,10 @@ export class Room {
       c.ghostQNext = 0;
       c.airborneTime = 0;
       c.groundY = c.y;
+      c.statQAsked = 0;
+      c.statQCorrect = 0;
+      c.statKills = 0;
+      c.statDeaths = 0;
     }
     this.enterBuild();
     this.broadcastLobby(); // lobby(build) makes clients build their NetClient (subscribing it)…
@@ -449,6 +462,7 @@ export class Room {
       return;
     }
     const target = this.clients.get(targetId)!;
+    target.statQAsked++;
     const cfg = waveConfig(this.wave, this.difficulty);
     this.phase = 'question';
     this.phaseTimer = cfg.answerTimeSec;
@@ -476,13 +490,17 @@ export class Room {
     if (!aq || aq.answered || aq.qid !== qid || aq.targetId !== c.id) return;
     aq.answered = true;
     const correct = choice === aq.q.correct;
+    if (correct) c.statQCorrect++;
     this.resolveQuestion(correct, c.name, aq.q);
   }
 
   private resolveGhostQuestion(c: Client, correct: boolean): void {
     const gq = c.ghostQ;
     if (!gq) return;
-    if (correct) this.baseHp = Math.min(BASE_HP, this.baseHp + GHOST_BASE_REPAIR);
+    if (correct) {
+      this.baseHp = Math.min(BASE_HP, this.baseHp + GHOST_BASE_REPAIR);
+      c.statQCorrect++;
+    }
     this.sendTo(c, {
       t: 'questionResult',
       questionId: gq.qid,
@@ -512,6 +530,7 @@ export class Room {
       }
       const qid = this.nextQid++;
       c.ghostQ = { qid, correct: q.correct, deadline: this.elapsed + GHOST_ANSWER_TIME_SEC };
+      c.statQAsked++;
       this.sendTo(c, {
         t: 'question',
         id: qid,
@@ -577,8 +596,34 @@ export class Room {
     this.zombies.reset();
     this.drops.clear();
     this.question = null;
-    this.broadcast({ t: 'gameOver', stats: { victory, wave: this.wave } });
+    const statsFile = this.writeStatsCsv(victory); // teacher-facing per-player results
+    this.broadcast({ t: 'gameOver', stats: { victory, wave: this.wave, statsFile: statsFile ?? undefined } });
     this.broadcastLobby();
+  }
+
+  /** Write per-player results to a CSV next to the host (exe). Returns the path, or null. */
+  private writeStatsCsv(victory: boolean): string | null {
+    try {
+      const players = [...this.clients.values()].filter((c) => c.joined && c.role === 'player');
+      const now = new Date();
+      const stamp = now.toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      const file = path.join(process.cwd(), `voxelcraft-stats-${stamp}.csv`);
+      const rows: string[] = [];
+      rows.push(`VoxelCraft results: ${victory ? 'VICTORY' : 'DEFEAT'} at wave ${Math.min(this.wave, MAX_WAVE)} (${now.toISOString()})`);
+      rows.push('');
+      rows.push('Player,Questions Asked,Questions Correct,Accuracy %,Zombies Killed,Deaths');
+      for (const c of players) {
+        const acc = c.statQAsked > 0 ? Math.round((c.statQCorrect / c.statQAsked) * 100) : 0;
+        const name = `"${(c.name || c.id).replace(/"/g, '""')}"`;
+        rows.push([name, c.statQAsked, c.statQCorrect, acc, c.statKills, c.statDeaths].join(','));
+      }
+      fs.writeFileSync(file, rows.join('\r\n') + '\r\n', 'utf8');
+      console.log(`[stats] saved results → ${file}`);
+      return file;
+    } catch (e) {
+      console.error('[stats] failed to write CSV:', (e as Error).message);
+      return null;
+    }
   }
 
   /** Back to a clean lobby (room emptied) — drops the game state, edits and any stale slots. */
@@ -713,6 +758,7 @@ export class Room {
       c.ghost = true;
       c.ghostQ = null;
       c.ghostQNext = this.elapsed + 1.5; // first bonus question shortly after death
+      c.statDeaths++;
       this.broadcast({ t: 'event', kind: 'death', data: { id: pid } });
     }
   }

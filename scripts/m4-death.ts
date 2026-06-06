@@ -87,13 +87,18 @@ async function main(): Promise<void> {
   player.send({ t: 'place', x: 8, y: 41, z: 8, id: 0 });
   await player.waitFor((m) => m.t === 'inventory', 4000, 'inv after place');
 
-  // stand on a zombie until it kills us (poll snapshots, chase the nearest zombie)
+  // stand on a zombie until it kills us. Require seeing the player ALIVE first, so a
+  // stale buffered "dead" snapshot (from a previous death) can't false-positive — this
+  // guarantees a REAL death transition (and an accurate death count for the CSV).
   const killSelf = async (): Promise<boolean> => {
+    let sawAlive = false;
     const deadline = Date.now() + 28000;
     while (Date.now() < deadline) {
       const snap = (await player.waitFor((m) => m.t === 'snapshot', 6000, 'snapshot while dying')) as Snap;
       const me = snap.players.find((p) => p.id === myId);
-      if (me?.dead) return true;
+      if (!me) continue;
+      if (!me.dead) sawAlive = true;
+      else if (sawAlive) return true; // died for real, after being observed alive
       if (snap.zombies.length > 0) {
         const z = snap.zombies[0]!;
         player.send({ t: 'move', pos: z.pos, yaw: 0, pitch: 0, anim: '' }); // hug the zombie so it melees us

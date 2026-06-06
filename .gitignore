@@ -1,6 +1,9 @@
 node_modules
 dist
+dist-host
 dist-ssr
 *.local
 .DS_Store
 .vite
+voxelcraft-stats-*.csv
+.gitmsg.tmp

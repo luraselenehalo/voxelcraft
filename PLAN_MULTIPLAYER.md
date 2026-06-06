@@ -44,7 +44,28 @@ build: `tsc --noEmit && tsc -p tsconfig.server.json && vite build`
 | **M5** | death → ghost spectator → bonus questions → respawn (starting loadout) at wave end | ✅ |
 | **M6** | host: immortal + creative flight/build, sticky role, anti-fly, control panel UI | ✅ |
 | **M7** | 100% mobile: touch controls, ≥48px tap targets, Wake Lock, force Fast, visibility pause, rotate hint | ✅ |
-| **M8** | polish: เสียง/เอฟเฟกต์เวฟ, miniboss, leaderboard, end-game stats | ⬜ |
+| **M8** | packaging "double-click & play": VoxelCraft-Host.exe (Node SEA) + start-game.bat, auto-open, firewall notice, teacher stats CSV | ✅ |
+| **M9** | polish: เสียง/เอฟเฟกต์เวฟ, miniboss, leaderboard | ⬜ |
+
+### M8 — packaging (เสร็จ)
+- **`npm run build:host`** → `dist-host/` folder: `voxelcraft-host.cjs` (server bundled by esbuild → 1 CJS file),
+  `public/` (client), `questions.csv` (editable), `start-game.bat`, `README.txt`.
+  **`npm run build:host:exe`** also builds `VoxelCraft-Host.exe`.
+- **exe = Node SEA** (not @yao-pkg/pkg): reuses the LOCAL node binary (no CDN base-binary download — pkg
+  tried to compile node from source offline and failed), first-party + future-proof; client/questions ship
+  as real files beside the exe so no asset-snapshot needed. Steps: `--experimental-sea-config` blob →
+  copy node → `postject` inject (devDep). Runs unsigned (modified node binary) — fine for classroom use.
+- **launch:** server starts, prints ROOM CODE + LAN join URLs + a firewall box, and auto-opens the browser
+  to `?host=1` (`AUTO_OPEN` = packaged exe or `--open`; `VOXEL_NO_OPEN=1` suppresses). `start-game.bat`
+  runs the exe if present, else `node voxelcraft-host.cjs --open`.
+- **path resolution (no import.meta.url, survives bundling):** `findClientDir()` = `<exeDir>/public` →
+  `cwd/public` → `cwd/dist`; `questions.csv`/stats via cwd candidates.
+- **firewall:** console box + a note on the host landing page (Allow access → Private networks).
+- **teacher stats:** at game end the server writes `voxelcraft-stats-<ts>.csv` next to the exe (per player:
+  questions asked/correct, accuracy %, zombies killed, deaths); the path is sent in `gameOver.statsFile`
+  and shown on the end screen.
+- **verified:** the actual exe (Node embedded, no PATH node) serves the client, resolves public/+questions.csv
+  beside it, auto-opens the browser, passes all 39 headless WS checks, and writes the stats CSV.
 
 ### M7 — mobile (เสร็จ)
 - **touch controls** (`ui/TouchControls.ts`): left virtual joystick (analog → `Input.moveX/moveY`), right-side drag = look (`Input.addLook`), big buttons attack/place/jump(hold→`Space`)/pause — ทุกปุ่ม ≥48px. multi-touch แยกตาม identifier + โซนที่เริ่มแตะ

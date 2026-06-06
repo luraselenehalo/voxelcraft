@@ -86,6 +86,13 @@ export class HostLanding {
     hint.textContent = 'Students: open the link or scan the QR, type the code, pick a name.';
     panel.appendChild(hint);
 
+    const firewall = document.createElement('div');
+    firewall.className = 'mp-firewall';
+    firewall.innerHTML =
+      '🛡️ <b>First run:</b> if Windows asks about the firewall, click <b>Allow access</b> ' +
+      'and tick <b>Private networks</b> — otherwise students on the Wi-Fi can’t join.';
+    panel.appendChild(firewall);
+
     this.root.appendChild(panel);
     parent.appendChild(this.root);
   }

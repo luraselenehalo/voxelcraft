@@ -793,6 +793,23 @@
   color: #b9c8a8;
   max-width: 420px;
 }
+.mp-go-stats {
+  font-size: 13px;
+  color: #8fa3b8;
+  max-width: 460px;
+  word-break: break-all;
+}
+.mp-firewall {
+  margin-top: 12px;
+  max-width: 460px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(217, 162, 39, 0.14);
+  border: 1px solid rgba(217, 162, 39, 0.5);
+  color: #e7d6a8;
+  font-size: 13px;
+  line-height: 1.4;
+}
 
 /* ===== M5/M6 co-op: role chip, paused banner, ghost banner, host panel ===== */
 #coop-role {

@@ -8,6 +8,7 @@ export class GameOverScreen {
   private readonly root: HTMLDivElement;
   private readonly title: HTMLDivElement;
   private readonly sub: HTMLDivElement;
+  private readonly stats: HTMLDivElement;
   private onClose: (() => void) | null = null;
   open = false;
 
@@ -20,6 +21,8 @@ export class GameOverScreen {
     this.title.className = 'mp-go-title';
     this.sub = document.createElement('div');
     this.sub.className = 'mp-go-sub';
+    this.stats = document.createElement('div');
+    this.stats.className = 'mp-go-stats';
     const btn = document.createElement('button');
     btn.className = 'menu-btn big';
     btn.textContent = 'Back to Menu';
@@ -27,7 +30,7 @@ export class GameOverScreen {
       this.hide();
       this.onClose?.();
     });
-    card.append(this.title, this.sub, btn);
+    card.append(this.title, this.sub, this.stats, btn);
     this.root.appendChild(card);
     parent.appendChild(this.root);
   }
@@ -44,6 +47,9 @@ export class GameOverScreen {
       this.title.dataset.win = '0';
       this.sub.textContent = `The base fell on wave ${Math.min(stats.wave, MAX_WAVE)}. Better luck next time!`;
     }
+    this.stats.textContent = stats.statsFile
+      ? `📊 Teacher: results saved on the host to ${stats.statsFile}`
+      : '';
     this.root.classList.remove('hidden');
   }
 

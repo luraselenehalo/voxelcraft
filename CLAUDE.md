@@ -82,7 +82,13 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 - หมายเหตุ: preview แบบ headless อาจ throttle requestAnimationFrame (เกมหยุดนิ่ง frame=0) ถ้าแท็บไม่ active — เป็นเรื่อง env ไม่ใช่บั๊กโค้ด
 
 ## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
-สถานะ: **M0–M7 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls/immortal/anti-fly + M7 mobile 100%) — M8 (polish) ยังไม่ทำ
+สถานะ: **M0–M8 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls + M7 mobile + M8 packaging exe) — M9 (polish) ยังไม่ทำ
+- M8 ที่ทำแล้ว (packaging "double-click & play"):
+  - `npm run build:host` → `dist-host/` (server bundle `voxelcraft-host.cjs` จาก esbuild, `public/`=client, `questions.csv`, `start-game.bat`, `README.txt`); `npm run build:host:exe` สร้าง `VoxelCraft-Host.exe` ด้วย
+  - **exe = Node SEA** (ไม่ใช่ pkg — pkg offline พยายาม compile node จาก source แล้วล้ม): ใช้ node binary ในเครื่อง (ไม่ดาวน์โหลด), `--experimental-sea-config` → blob → copy node → `postject` inject (devDep). client/questions วางข้างๆ exe (ไม่ฝัง) → รันแบบ unsigned (ok สำหรับห้องเรียน)
+  - **launch:** print ROOM CODE + LAN URLs + กล่อง firewall, auto-open browser `?host=1` (`AUTO_OPEN`=exe หรือ `--open`; `VOXEL_NO_OPEN=1` ปิด). path resolution ไม่ใช้ `import.meta.url` (`findClientDir`: `<exeDir>/public`→`cwd/public`→`cwd/dist`; questions/stats ผ่าน cwd)
+  - **teacher stats:** จบเกม server เขียน `voxelcraft-stats-<ts>.csv` ข้าง exe (ต่อผู้เล่น: ถาม/ถูก/accuracy/ฆ่าซอมบี้/ตาย), path ส่งใน `gameOver.statsFile` โชว์ที่ end screen. firewall note ที่ HostLanding ด้วย
+  - **ทดสอบ:** exe จริง (node ฝังใน, ไม่ใช้ PATH node) เสิร์ฟ client + resolve public/+questions ข้างตัว + auto-open + ผ่าน 39 WS checks + เขียน CSV. `scripts/build-host.mjs` เป็น build tool (ไม่ใช่ runtime)
 - M7 ที่ทำแล้ว (mobile 100%):
   - **touch controls** `ui/TouchControls.ts`: จอยซ้าย (อนาล็อก→`Input.moveX/moveY`), ลากขวา=มอง (`Input.addLook`), ปุ่มใหญ่ attack/place/jump(กด=`Space`)/pause ≥48px. multi-touch แยกตาม identifier + โซนเริ่มแตะ
   - `Input.touch` mode (ไม่มี pointer lock; `requestLock` no-op); main ใช้ `engaged = panel==='none' && coopModal==='none'` แทน `locked`; `Controller` บวก `moveX/moveY` เข้ากับ wish

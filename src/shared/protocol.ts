@@ -19,6 +19,7 @@ export interface PlayerInventory {
 export interface GameOverStats {
   victory: boolean;
   wave: number;
+  statsFile?: string; // where the host wrote the per-player results CSV (shown on the end screen)
 }
 
 export interface ArenaConfig {

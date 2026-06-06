@@ -6,14 +6,35 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { decode, encode, type ClientMessage } from '../shared/protocol';
 import { Room } from './Room';
 
 const PORT = 8888;
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DIST = path.resolve(HERE, '../../dist'); // <project>/dist
+
+/**
+ * Locate the built client. Works in dev (cwd = project root → dist/) and when
+ * packaged (the exe ships a `public/` folder beside it; double-click sets the cwd
+ * to that folder, and process.execPath points at the exe). No import.meta.url, so
+ * it survives bundling to a single CJS file for the exe.
+ */
+function findClientDir(): string {
+  const candidates = [
+    path.join(path.dirname(process.execPath), 'public'), // packaged: public/ beside the exe
+    path.resolve(process.cwd(), 'public'), // launched from the host folder
+    path.resolve(process.cwd(), 'dist'), // dev: cwd is the project root
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(path.join(c, 'index.html'))) return c;
+    } catch {
+      /* keep looking */
+    }
+  }
+  return candidates[0];
+}
+const DIST = findClientDir();
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -107,16 +128,49 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+/** Open the host landing page in the default browser (packaged launch, or --open). */
+function openBrowser(url: string): void {
+  try {
+    if (process.platform === 'win32') spawn('cmd', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore' }).unref();
+    else if (process.platform === 'darwin') spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    else spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+  } catch {
+    /* no browser / headless — the console URL still works */
+  }
+}
+
+const HOST_URL = `http://localhost:${PORT}/?host=1`;
+// "packaged" = the executable is our exe, not a plain node binary (covers Node SEA and
+// pkg). Auto-open the browser only when packaged or asked (--open), so `npm run server`
+// in dev doesn't pop a browser.
+const PACKAGED = !/[\\/]node(\.exe)?$/i.test(process.execPath);
+const AUTO_OPEN = (PACKAGED || process.argv.includes('--open')) && process.env.VOXEL_NO_OPEN !== '1';
+
 server.listen(PORT, () => {
   console.log('');
-  console.log('  ╔══════════════════════════════════════════╗');
-  console.log(`  ║   VoxelCraft — Classroom Co-op            ║`);
-  console.log(`  ║   ROOM CODE:  ${ROOM_CODE}                       ║`);
-  console.log('  ╚══════════════════════════════════════════╝');
+  console.log('  ╔════════════════════════════════════════════════════╗');
+  console.log('  ║   VoxelCraft — Classroom Co-op                      ║');
+  console.log(`  ║   ROOM CODE:  ${ROOM_CODE}                                 ║`);
+  console.log('  ╚════════════════════════════════════════════════════╝');
   console.log('');
-  console.log(`    Teacher (host): http://localhost:${PORT}/?host=1`);
-  console.log('    Students join:');
-  for (const ip of localIPv4s()) console.log(`        http://${ip}:${PORT}/   (code ${ROOM_CODE})`);
+  console.log(`    Teacher (host): ${HOST_URL}`);
+  console.log('    Students join (same Wi-Fi):');
+  const ips = localIPv4s();
+  if (ips.length === 0) console.log(`        http://localhost:${PORT}/   (code ${ROOM_CODE})`);
+  for (const ip of ips) console.log(`        http://${ip}:${PORT}/   (code ${ROOM_CODE})`);
   console.log('');
-  console.log('  Windows Firewall: allow Node.js on Private networks the first time.');
+  console.log('  ┌─ Windows Firewall ─────────────────────────────────┐');
+  console.log('  │  First run: if a Windows Security popup appears,    │');
+  console.log('  │  click "Allow access" and TICK "Private networks". │');
+  console.log('  │  Without it, students on the Wi-Fi cannot join.     │');
+  console.log('  └────────────────────────────────────────────────────┘');
+  console.log('');
+  console.log(`  Serving the game from: ${DIST}`);
+  if (AUTO_OPEN) {
+    console.log('  Opening the host page in your browser…');
+    openBrowser(HOST_URL);
+  } else {
+    console.log(`  Open ${HOST_URL} to host.`);
+  }
+  console.log('  Keep this window open while you play. Close it to stop the server.');
 });
