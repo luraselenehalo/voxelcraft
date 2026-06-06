@@ -104,6 +104,8 @@ export type ClientMessage =
   | { t: 'place'; x: number; y: number; z: number; id: number }
   | { t: 'attack'; targetId: number }
   | { t: 'answer'; questionId: number; choice: number }
+  | { t: 'acceptQuestion'; qid: number } // opt-in: take the offered question (→ it opens)
+  | { t: 'declineQuestion'; qid: number } // opt-in: pass; rotation moves to the next player
   | { t: 'pickupDrop'; dropId: number }
   | { t: 'useItem'; item: 'potion' | 'repairKit' }
   | { t: 'shop'; action: ShopAction }
@@ -140,6 +142,15 @@ export type ServerMessage =
   | { t: 'inventory'; inv: PlayerInventory; coins: number } // private: sent to the owning player when it changes
   | { t: 'event'; kind: string; data?: unknown }
   | {
+      // opt-in accept prompt: the rotation picked this player; they have `decideTime`s
+      // to accept (then the real `question` opens) or it passes to the next player.
+      t: 'questionOffer';
+      qid: number;
+      targetPlayerId: string;
+      targetName: string;
+      decideTime: number; // seconds to accept
+    }
+  | {
       t: 'question';
       id: number;
       text: string;
@@ -157,6 +168,7 @@ export type ServerMessage =
       rewardTier: number;
       answeredBy: string | null; // name of the player who answered, or null on timeout
       bonus: boolean;
+      coinBonus: number; // personal coins awarded to the accepter for a correct answer (0 otherwise)
     }
   | { t: 'gameOver'; stats: GameOverStats }
   | { t: 'correction'; pos: [number, number, number] }

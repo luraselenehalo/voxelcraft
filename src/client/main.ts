@@ -450,6 +450,10 @@ async function main(): Promise<void> {
   // between-wave quiz: the called-on player answers with number keys (stays pointer-locked)
   let questionActive = false;
   let questionIsTarget = false;
+  // opt-in accept window (precedes the question): picked player presses F / taps to accept
+  let offerActive = false;
+  let offerIsTarget = false;
+  let offerQid = -1;
   let coopGhost = false; // local player is currently a dead ghost
   let lastSpaceTap = -1; // for the host's double-tap-space fly toggle
   let qHideTimer: number | null = null; // pending question-result auto-hide
@@ -626,6 +630,24 @@ async function main(): Promise<void> {
         shopScreen.update(inv, coins);
         if (controller) controller.speedMultiplier = 1 + inv.speedTier * SPEED_PER_TIER; // Swift Boots
       },
+      onQuestionOffer: (o, isTarget) => {
+        // accept prompt precedes the real question. Target presses F / taps; others wait.
+        if (qHideTimer) {
+          clearTimeout(qHideTimer);
+          qHideTimer = null;
+        }
+        questionActive = false;
+        offerActive = true;
+        offerIsTarget = isTarget;
+        offerQid = o.qid;
+        questionOverlay.showOffer(
+          o.targetName,
+          isTarget,
+          o.decideTime,
+          () => net?.sendAcceptQuestion(o.qid), // accept (button / F)
+          () => net?.sendDeclineQuestion(o.qid), // pass (button)
+        );
+      },
       onQuestion: (q, isTarget) => {
         // the target answers with number keys and stays pointer-locked (robust: no
         // re-lock dance). Click handler is kept as a fallback when not locked.
@@ -633,6 +655,7 @@ async function main(): Promise<void> {
           clearTimeout(qHideTimer); // a prior result's auto-hide must not dismiss this new question
           qHideTimer = null;
         }
+        offerActive = false;
         questionActive = true;
         questionIsTarget = isTarget;
         questionOverlay.showQuestion(
@@ -643,12 +666,14 @@ async function main(): Promise<void> {
       },
       onQuestionResult: (r) => {
         questionActive = false;
+        offerActive = false;
         questionOverlay.showResult({
           correct: r.correct,
           correctChoice: r.correctChoice,
           answeredBy: r.answeredBy,
           rewardTier: r.rewardTier,
           bonus: r.bonus,
+          coinBonus: r.coinBonus,
         });
         if (qHideTimer) clearTimeout(qHideTimer);
         qHideTimer = window.setTimeout(() => {
@@ -658,6 +683,7 @@ async function main(): Promise<void> {
       },
       onGameOver: (stats) => {
         questionActive = false;
+        offerActive = false;
         if (qHideTimer) {
           clearTimeout(qHideTimer);
           qHideTimer = null;
@@ -695,6 +721,8 @@ async function main(): Promise<void> {
     coopModal = 'none';
     questionActive = false;
     questionIsTarget = false;
+    offerActive = false;
+    offerIsTarget = false;
     coopGhost = false;
     skipVoted = false;
     shopScreen.setVisible(false);
@@ -897,7 +925,11 @@ async function main(): Promise<void> {
       const n = Number(code.slice(5));
       if (n >= 1 && n <= 9) hotbar.setIndex(n - 1);
     } else if (code === 'KeyF') {
-      if (net && net.role !== 'host') return; // only the host flies in co-op (survival = no fly)
+      if (net && net.role !== 'host') {
+        // survival players don't fly — F accepts an offered question instead
+        if (offerActive && offerIsTarget) net.sendAcceptQuestion(offerQid);
+        return;
+      }
       player.flying = !player.flying;
       player.velocity.set(0, 0, 0);
     } else if (code === 'Space') {
@@ -1006,7 +1038,7 @@ async function main(): Promise<void> {
     // touch devices have no pointer lock — "engaged" means playing with no panel/modal open
     const engaged = input.touch ? panel === 'none' && coopModal === 'none' : input.locked;
     const active = screen === 'playing' && engaged && !chat.isOpen && !net?.paused;
-    if (touchControls) touchControls.setVisible(active && !questionActive);
+    if (touchControls) touchControls.setVisible(active && !questionActive && !offerActive);
 
     if (active) {
       controller.update(dt);

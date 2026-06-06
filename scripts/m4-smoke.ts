@@ -126,13 +126,19 @@ async function main(): Promise<void> {
   for (let wave = 1; wave <= MAX_WAVE; wave++) {
     host.send({ t: 'host:skip' }); // build → wave
     await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'wave' && m.wave === wave, 4000, `wave ${wave}`);
-    host.send({ t: 'host:skip' }); // wave → question
-    const q = (await player.waitFor((m) => m.t === 'question', 4000, `wave ${wave} question`)) as Extract<
+    host.send({ t: 'host:skip' }); // wave → question (opt-in: an accept prompt comes first)
+    const offer = (await player.waitFor((m) => m.t === 'questionOffer', 4000, `wave ${wave} offer`)) as Extract<
+      ServerMessage,
+      { t: 'questionOffer' }
+    >;
+    if (wave === 1) check(offer.targetPlayerId === myId, 'the only player is offered the question');
+    player.send({ t: 'acceptQuestion', qid: offer.qid }); // accept → the real question opens
+    const q = (await player.waitFor((m) => m.t === 'question' && m.id === offer.qid, 4000, `wave ${wave} question`)) as Extract<
       ServerMessage,
       { t: 'question' }
     >;
     if (wave === 1) {
-      check(q.targetPlayerId === myId, 'the only player is called on');
+      check(q.targetPlayerId === myId, 'the accepter answers');
       check(q.choices.length === 4, 'question has 4 choices');
     }
     player.send({ t: 'answer', questionId: q.id, choice: 0 });

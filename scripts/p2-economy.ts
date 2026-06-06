@@ -246,9 +246,14 @@ async function reachPrepWithCoins(host: Client, player: Client, myId: string, ta
       continue;
     }
     if (s.phase === 'question') {
+      // opt-in: accept the offer (if it's ours), then answer once the question opens
+      const offer = player.drain((m) => m.t === 'questionOffer' && (m as Extract<ServerMessage, { t: 'questionOffer' }>).targetPlayerId === myId);
+      if (offer) {
+        player.send({ t: 'acceptQuestion', qid: (offer as Extract<ServerMessage, { t: 'questionOffer' }>).qid });
+        continue;
+      }
       const q = player.drain((m) => m.t === 'question' && (m as Extract<ServerMessage, { t: 'question' }>).targetPlayerId === myId);
       if (q) player.send({ t: 'answer', questionId: (q as Extract<ServerMessage, { t: 'question' }>).id, choice: 0 });
-      else host.send({ t: 'host:skip' });
       continue;
     }
     // wave

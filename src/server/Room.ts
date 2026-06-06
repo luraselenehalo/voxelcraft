@@ -54,7 +54,9 @@ import {
   powerupCost,
   MAXHP_PER_TIER,
   SHOP_CONSUMABLES,
-  QUESTION_DISCONNECT_SKIP_SEC,
+  QUESTION_DECIDE_SEC,
+  QUESTION_MAX_DECLINES,
+  QUESTION_ACCEPT_BONUS,
   RECONNECT_GRACE_SEC,
   GHOST_BASE_REPAIR,
   GHOST_QUESTION_COOLDOWN_SEC,
@@ -105,10 +107,15 @@ interface Client {
 
 interface ActiveQuestion {
   q: Question;
-  qid: number; // unique per asking
-  targetId: string;
+  qid: number; // unique per asking (shared by the offer and the opened question)
+  order: string[]; // fair-rotation order of the alive players who may be offered
+  idx: number; // index into `order` of the current offer
+  declines: number; // consecutive declines/timeouts this question
+  stage: 'offer' | 'answer'; // accept prompt vs the real question
+  targetId: string; // the player currently being offered / answering
+  decideTimer: number; // counts down during the accept window
+  answerTimer: number; // counts down once accepted
   answered: boolean;
-  skipTimer: number; // counts up while the target is disconnected
 }
 
 const ARENA_CONFIG: ArenaConfig = {
@@ -288,7 +295,9 @@ export class Room {
     const c = this.clients.get(id);
     if (!c) return;
     c.connected = true;
-    // while the host has paused, ignore world/combat intents (host controls + chat still flow)
+    // while the host has paused, ignore world/combat/quiz intents (host controls + chat
+    // still flow). Quiz intents are blocked too, else a client could accept + answer and
+    // advance the round (respawning ghosts, awarding coins) while the game is paused.
     if (this.paused) {
       if (
         msg.t === 'move' ||
@@ -296,7 +305,10 @@ export class Room {
         msg.t === 'place' ||
         msg.t === 'attack' ||
         msg.t === 'useItem' ||
-        msg.t === 'pickupDrop'
+        msg.t === 'pickupDrop' ||
+        msg.t === 'answer' ||
+        msg.t === 'acceptQuestion' ||
+        msg.t === 'declineQuestion'
       ) {
         return;
       }
@@ -373,6 +385,14 @@ export class Room {
       }
       case 'answer': {
         this.handleAnswer(c, msg.questionId, msg.choice);
+        break;
+      }
+      case 'acceptQuestion': {
+        this.handleAccept(c, msg.qid);
+        break;
+      }
+      case 'declineQuestion': {
+        this.handleDecline(c, msg.qid);
         break;
       }
       case 'pickupDrop': {
@@ -484,6 +504,7 @@ export class Room {
   }
 
   private enterBuild(): void {
+    this.respawnGhosts(); // dead players come back for the next prep (death cost = the wave just played)
     this.phase = 'build';
     this.phaseTimer = PREP_PHASE_SEC; // the long "prep" phase (shop + rebuild); skippable by vote
     this.resetSkipVotes();
@@ -523,30 +544,101 @@ export class Room {
   }
 
   /** Wave cleared → call on one player to answer for a team reward. */
+  /** Begin the between-wave team question with the OPT-IN accept flow. */
   private startQuestion(): void {
-    const targetId = this.nextTarget();
-    const q = this.bank.pick(waveConfig(this.wave, this.difficulty).level);
-    if (!targetId || !q) {
-      // nobody to ask (or empty bank): hand out a reduced reward and move on
-      this.resolveQuestion(false, null, q);
+    const order = this.aliveAskOrder(); // alive, connected, non-host, non-ghost — fair rotation
+    if (order.length === 0) {
+      // no alive survival players to ask → skip the question phase entirely
+      this.question = null;
+      this.advanceRound();
       return;
     }
-    const target = this.clients.get(targetId)!;
-    target.statQAsked++;
-    const cfg = waveConfig(this.wave, this.difficulty);
+    const q = this.bank.pick(waveConfig(this.wave, this.difficulty).level);
+    if (!q) {
+      // empty bank: nothing to ask → reduced reward, move on (no UI)
+      this.question = null;
+      this.resolveQuestion(false, null, null);
+      return;
+    }
     this.phase = 'question';
+    this.question = {
+      q,
+      qid: this.nextQid++,
+      order,
+      idx: -1,
+      declines: 0,
+      stage: 'offer',
+      targetId: '',
+      decideTimer: 0,
+      answerTimer: 0,
+      answered: false,
+    };
+    this.offerTo(0); // prompt the first player to accept
+  }
+
+  /** Send the accept prompt to order[from] (skipping anyone no longer eligible). */
+  private offerTo(from: number): void {
+    const aq = this.question;
+    if (!aq) return;
+    let idx = from;
+    while (idx < aq.order.length && !this.canBeOffered(aq.order[idx]!)) idx++;
+    if (idx >= aq.order.length || aq.declines >= QUESTION_MAX_DECLINES) {
+      this.resolveQuestion(false, null, aq.q); // ran out of players / too many declines → reduced reward
+      return;
+    }
+    const t = this.clients.get(aq.order[idx]!)!;
+    aq.idx = idx;
+    aq.stage = 'offer';
+    aq.targetId = t.id;
+    aq.decideTimer = QUESTION_DECIDE_SEC;
+    this.phaseTimer = QUESTION_DECIDE_SEC;
+    this.broadcast({ t: 'questionOffer', qid: aq.qid, targetPlayerId: t.id, targetName: t.name, decideTime: QUESTION_DECIDE_SEC });
+  }
+
+  /** A player still alive/connected and eligible to be offered the question? */
+  private canBeOffered(id: string): boolean {
+    const c = this.clients.get(id);
+    return !!c && c.joined && c.connected && !c.ghost && c.role === 'player' && c.hp > 0;
+  }
+
+  /** Move past the current offer. `declined` (timeout / active decline) counts toward the cap. */
+  private advanceOffer(declined: boolean): void {
+    const aq = this.question;
+    if (!aq || aq.stage !== 'offer') return;
+    if (declined) aq.declines++;
+    if (aq.declines >= QUESTION_MAX_DECLINES) {
+      this.resolveQuestion(false, null, aq.q);
+      return;
+    }
+    this.offerTo(aq.idx + 1);
+  }
+
+  private handleAccept(c: Client, qid: number): void {
+    const aq = this.question;
+    if (!aq || aq.stage !== 'offer' || aq.qid !== qid || aq.targetId !== c.id) return;
+    if (!this.canBeOffered(c.id)) return; // ghosts / disconnected can't accept
+    const cfg = waveConfig(this.wave, this.difficulty);
+    aq.stage = 'answer';
+    aq.answered = false;
+    aq.answerTimer = cfg.answerTimeSec;
     this.phaseTimer = cfg.answerTimeSec;
-    this.question = { q, qid: this.nextQid++, targetId, answered: false, skipTimer: 0 };
+    c.statQAsked++; // accepting = genuinely being asked (declines don't count)
     this.broadcast({
       t: 'question',
-      id: this.question.qid,
-      text: q.text,
-      choices: q.choices,
+      id: aq.qid,
+      text: aq.q.text,
+      choices: aq.q.choices,
       answerTime: cfg.answerTimeSec,
-      targetPlayerId: targetId,
-      targetName: target.name,
+      targetPlayerId: c.id,
+      targetName: c.name,
       bonus: false,
     });
+  }
+
+  private handleDecline(c: Client, qid: number): void {
+    const aq = this.question;
+    if (!aq || aq.stage !== 'offer' || aq.qid !== qid || aq.targetId !== c.id) return;
+    this.advanceOffer(true); // active pass → counts like a timeout
   }
 
   private handleAnswer(c: Client, qid: number, choice: number): void {
@@ -555,13 +647,20 @@ export class Room {
       this.resolveGhostQuestion(c, choice === c.ghostQ.correct);
       return;
     }
-    // the team between-wave question
+    // the team between-wave question — only the accepter, only in the answer stage
     const aq = this.question;
-    if (!aq || aq.answered || aq.qid !== qid || aq.targetId !== c.id) return;
+    if (!aq || aq.stage !== 'answer' || aq.answered || aq.qid !== qid || aq.targetId !== c.id) return;
+    if (c.ghost) return; // defensive: a ghost may never answer the team question
     aq.answered = true;
     const correct = choice === aq.q.correct;
-    if (correct) c.statQCorrect++;
-    this.resolveQuestion(correct, c.name, aq.q);
+    let coinBonus = 0;
+    if (correct) {
+      c.statQCorrect++;
+      coinBonus = QUESTION_ACCEPT_BONUS; // personal reward for accepting AND answering right
+      c.coins += coinBonus;
+      this.sendInventory(c); // coins changed
+    }
+    this.resolveQuestion(correct, c.name, aq.q, coinBonus);
   }
 
   private resolveGhostQuestion(c: Client, correct: boolean): void {
@@ -579,6 +678,7 @@ export class Room {
       rewardTier: correct ? 2 : 0,
       answeredBy: correct ? c.name : null,
       bonus: true,
+      coinBonus: 0,
     });
     c.ghostQ = null;
     c.ghostQNext = this.elapsed + GHOST_QUESTION_COOLDOWN_SEC;
@@ -634,7 +734,7 @@ export class Room {
     }
   }
 
-  private resolveQuestion(correct: boolean, answeredBy: string | null, q: Question | null): void {
+  private resolveQuestion(correct: boolean, answeredBy: string | null, q: Question | null, coinBonus = 0): void {
     const tier: RewardTier = correct ? 2 : 1; // full on a correct answer, reduced otherwise
     if (q) {
       this.broadcast({
@@ -645,8 +745,11 @@ export class Room {
         rewardTier: tier,
         answeredBy,
         bonus: false,
+        coinBonus,
       });
     }
+    // rotate the asked-queue so a different player gets first dibs next time
+    if (this.askQueue.length > 1) this.askQueue.push(this.askQueue.shift()!);
     const players = [...this.clients.values()].filter((c) => c.joined && c.connected && c.role === 'player').length;
     const crates = cratesForTier(tier, Math.max(1, players));
     if (crates > 0) this.drops.spawnBatch(crates);
@@ -733,21 +836,23 @@ export class Room {
     if (this.phase === 'build') this.startWave();
     else if (this.phase === 'wave') {
       this.zombies.reset();
-      this.respawnGhosts(); // skipping a wave ends it → ghosts come back, same as a natural clear
-      this.startQuestion();
+      this.startQuestion(); // skipping a wave ends it (ghosts respawn at the next prep, like a natural clear)
     } else if (this.phase === 'question') {
       this.resolveQuestion(false, null, this.question?.q ?? null);
     }
   }
 
-  /** Next player to be called on (fair rotation: nobody twice until all have gone). */
-  private nextTarget(): string | null {
-    const eligible = [...this.clients.values()].filter((c) => c.joined && c.role === 'player' && c.connected);
-    if (eligible.length === 0) return null;
+  /** Fair-rotation order of the players who may be OFFERED the team question:
+   *  alive, connected, non-host, NON-GHOST. Ghosts are excluded entirely (they only
+   *  get their own bonus questions). Keeps prior rotation order; appends new players. */
+  private aliveAskOrder(): string[] {
+    const eligible = [...this.clients.values()].filter(
+      (c) => c.joined && c.connected && c.role === 'player' && !c.ghost && c.hp > 0,
+    );
     const ids = new Set(eligible.map((c) => c.id));
-    this.askQueue = this.askQueue.filter((id) => ids.has(id));
-    if (this.askQueue.length === 0) this.askQueue = eligible.map((c) => c.id);
-    return this.askQueue.shift() ?? null;
+    this.askQueue = this.askQueue.filter((id) => ids.has(id)); // drop anyone no longer eligible
+    for (const c of eligible) if (!this.askQueue.includes(c.id)) this.askQueue.push(c.id); // append newcomers
+    return [...this.askQueue];
   }
 
   private useItem(c: Client, item: 'potion' | 'repairKit'): void {
@@ -888,21 +993,30 @@ export class Room {
         (x, y, z) => this.zombieBreakBlock(x, y, z),
       );
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
-      if (this.zombies.cleared) {
-        this.respawnGhosts(); // the wave ended → everyone comes back (starting loadout)
-        this.startQuestion();
-      }
+      if (this.zombies.cleared) this.startQuestion(); // wave done → between-wave team question (ghosts excluded; respawn at next prep)
     } else if (this.phase === 'question') {
       const aq = this.question;
       if (!aq) return;
-      const target = this.clients.get(aq.targetId);
-      if (!target || !target.connected) {
-        aq.skipTimer += dt;
-        if (aq.skipTimer >= QUESTION_DISCONNECT_SKIP_SEC) this.startQuestion(); // re-pick someone else
-        return;
+      if (aq.stage === 'offer') {
+        // disconnected / no-longer-eligible target → pass to the next immediately (no 10s wait)
+        if (!this.canBeOffered(aq.targetId)) {
+          this.offerTo(aq.idx + 1);
+          return;
+        }
+        aq.decideTimer -= dt;
+        this.phaseTimer = Math.max(0, aq.decideTimer);
+        if (aq.decideTimer <= 0) this.advanceOffer(true); // declined by timeout → next player
+      } else {
+        // answer stage
+        const target = this.clients.get(aq.targetId);
+        if (!target || !target.connected) {
+          this.resolveQuestion(false, null, aq.q); // the accepter dropped → unanswered (reduced)
+          return;
+        }
+        aq.answerTimer -= dt;
+        this.phaseTimer = Math.max(0, aq.answerTimer);
+        if (aq.answerTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out
       }
-      this.phaseTimer -= dt;
-      if (this.phaseTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out → reduced reward
     }
   }
 

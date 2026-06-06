@@ -34,9 +34,11 @@ export interface JoinInfo {
 
 export type QuestionMsg = Extract<ServerMessage, { t: 'question' }>;
 export type QuestionResultMsg = Extract<ServerMessage, { t: 'questionResult' }>;
+export type QuestionOfferMsg = Extract<ServerMessage, { t: 'questionOffer' }>;
 
 /** UI hooks for the discrete M4 events (the per-frame state is read from fields). */
 export interface NetUI {
+  onQuestionOffer: (o: QuestionOfferMsg, isTarget: boolean) => void;
   onQuestion: (q: QuestionMsg, isTarget: boolean) => void;
   onQuestionResult: (r: QuestionResultMsg) => void;
   onGameOver: (stats: GameOverStats) => void;
@@ -195,6 +197,16 @@ export class NetClient {
     this.d.conn.send({ t: 'answer', questionId, choice });
   }
 
+  /** Opt-in: accept the offered question (it then opens for me). */
+  sendAcceptQuestion(qid: number): void {
+    this.d.conn.send({ t: 'acceptQuestion', qid });
+  }
+
+  /** Opt-in: pass on the offered question (rotation moves to the next player). */
+  sendDeclineQuestion(qid: number): void {
+    this.d.conn.send({ t: 'declineQuestion', qid });
+  }
+
   sendChat(text: string): void {
     this.d.conn.send({ t: 'chat', text });
   }
@@ -243,6 +255,9 @@ export class NetClient {
         this.inv = msg.inv;
         this.coins = msg.coins;
         this.d.ui.onInventory(msg.inv, msg.coins);
+        break;
+      case 'questionOffer':
+        this.d.ui.onQuestionOffer(msg, msg.targetPlayerId === this.d.conn.playerId);
         break;
       case 'question':
         this.d.ui.onQuestion(msg, msg.targetPlayerId === this.d.conn.playerId);

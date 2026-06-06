@@ -309,6 +309,14 @@ export const ZOMBIE_BLOCK_BREAK_SEC = 1.6; // time to chew through one placed bl
 // ── question flow ──
 export const QUESTION_DISCONNECT_SKIP_SEC = 5; // re-pick if the called-on player drops
 
+// ── opt-in question accept flow (this milestone) ──
+// When the rotation picks a player they first get an ACCEPT prompt (not the question).
+// Accept within QUESTION_DECIDE_SEC → the real question opens; decline / time out →
+// pass to the next player. After QUESTION_MAX_DECLINES in a row, resolve unanswered.
+export const QUESTION_DECIDE_SEC = 10; // seconds to accept the prompt
+export const QUESTION_MAX_DECLINES = 3; // consecutive declines/timeouts → reduced reward, move on
+export const QUESTION_ACCEPT_BONUS = 15; // personal coins for accepting AND answering correctly
+
 // ── reconnect ──
 // A player who drops mid-game keeps their slot (hp/inventory/position) this long,
 // so a wifi blip + auto-reconnect resumes the same identity instead of resetting.

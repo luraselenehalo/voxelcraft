@@ -135,23 +135,23 @@ async function main(): Promise<void> {
   }
   check(ghostBlocked, 'ghost cannot place blocks');
 
-  // wave ends → respawn with the starting loadout
-  host.send({ t: 'host:skip' }); // wave → question (respawns ghosts)
+  // wave ends → the dead player respawns at the NEXT prep (the question phase is skipped
+  // here because the only player is a ghost, so there's nobody alive to ask)
+  host.send({ t: 'host:skip' }); // wave → (no-one alive to ask) → next prep, respawn
   const invR = (await player.waitFor((m) => m.t === 'inventory', 4000, 'inventory on respawn')) as Extract<
     ServerMessage,
     { t: 'inventory' }
   >;
   check(invR.inv.barricades === STARTING_LOADOUT.barricades, 'respawn restores the starting loadout (barricades reset)');
   const aliveSnap = (await player.waitFor(
-    (m) => m.t === 'snapshot' && !!m.players.find((p) => p.id === myId && !p.dead),
+    (m) => m.t === 'snapshot' && m.phase === 'build' && !!m.players.find((p) => p.id === myId && !p.dead),
     5000,
-    'alive again',
+    'alive again at next prep',
   )) as Snap;
-  check(!aliveSnap.players.find((p) => p.id === myId)?.dead, 'player is alive again after the wave');
+  check(!aliveSnap.players.find((p) => p.id === myId)?.dead, 'player respawns for the next prep (death cost = the played wave)');
 
   // ── fix A: die again, lose the game while a ghost, then replay → must NOT stay a ghost ──
-  host.send({ t: 'host:skip' }); // question → build (wave 2)
-  await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build', 4000, 'build w2');
+  // (we're already in the wave-2 prep after respawning above)
   host.send({ t: 'host:skip' }); // build → wave 2
   await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'wave', 4000, 'wave 2');
   check(await killSelf(), 'player died again (ghost) during wave 2');
