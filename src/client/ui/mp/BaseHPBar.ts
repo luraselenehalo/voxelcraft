@@ -59,6 +59,13 @@ export class BaseHPBar {
     this.hpText.textContent = `${Math.ceil(hp)}`;
   }
 
+  /** Pulse the base bar red (zombies are damaging the base). */
+  flash(): void {
+    this.baseFill.classList.remove('mp-flash');
+    void this.baseFill.offsetWidth; // restart the CSS animation
+    this.baseFill.classList.add('mp-flash');
+  }
+
   setVisible(v: boolean): void {
     this.root.classList.toggle('hidden', !v);
   }

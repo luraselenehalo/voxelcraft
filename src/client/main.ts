@@ -303,7 +303,7 @@ async function main(): Promise<void> {
 
   const toggleInventory = (): void => {
     if (screen !== 'playing') return;
-    if (net) return; // co-op uses the survival item strip, not the creative inventory
+    if (net && net.role !== 'host') return; // survival players use the item strip; the host gets the creative inventory
     if (panel === 'inventory') {
       inventory.setOpen(false);
       panel = 'none';
@@ -451,6 +451,7 @@ async function main(): Promise<void> {
   let coopGhost = false; // local player is currently a dead ghost
   let lastSpaceTap = -1; // for the host's double-tap-space fly toggle
   let qHideTimer: number | null = null; // pending question-result auto-hide
+  let camShake = 0; // decaying camera-shake magnitude (blocks) when the local player is hit
   const baseHpBar = new BaseHPBar(app); // co-op base + player HP HUD
   const waveBanner = new WaveBanner(app); // co-op phase/wave status
   const inventoryHud = new InventoryHUD(app); // co-op survival items
@@ -469,7 +470,34 @@ async function main(): Promise<void> {
   ghostBanner.id = 'coop-ghost';
   ghostBanner.className = 'hidden';
   ghostBanner.textContent = '👻 You died — fly as a ghost. Answer bonus questions to repair the base. Respawn at wave end.';
-  app.append(roleChip, pausedOverlay, ghostBanner);
+  // red screen vignette flashed when the local player is hit (pure CSS, mobile-safe)
+  const hitVignette = document.createElement('div');
+  hitVignette.id = 'hit-vignette';
+  // "⚠️ Base under attack!" alert banner (throttled by the server)
+  const baseAlert = document.createElement('div');
+  baseAlert.id = 'base-alert';
+  baseAlert.className = 'hidden';
+  baseAlert.textContent = '⚠️ Base under attack!';
+  app.append(roleChip, pausedOverlay, ghostBanner, hitVignette, baseAlert);
+
+  let baseAlertTimer: number | null = null;
+  const showBaseAlert = (): void => {
+    baseHpBar.flash();
+    audio.warn();
+    baseAlert.classList.remove('hidden');
+    baseAlert.classList.remove('show');
+    void baseAlert.offsetWidth; // restart the fade
+    baseAlert.classList.add('show');
+    if (baseAlertTimer) clearTimeout(baseAlertTimer);
+    baseAlertTimer = window.setTimeout(() => baseAlert.classList.add('hidden'), 1600);
+  };
+  const flashHurt = (): void => {
+    hitVignette.classList.remove('show');
+    void hitVignette.offsetWidth; // restart the CSS fade
+    hitVignette.classList.add('show');
+    camShake = 0.16; // subtle ~0.2s shake; decays in the main loop
+    audio.hurt();
+  };
 
   const hostPanel = new HostPanel(app, {
     onPause: () => net?.sendHostPause(),
@@ -502,9 +530,22 @@ async function main(): Promise<void> {
     entities.clear(); // drop single-player mobs
 
     const coopEvent = (kind: string, data: unknown): void => {
-      const d = (data ?? {}) as { wave?: number; by?: string; item?: string; id?: string };
+      const d = (data ?? {}) as { wave?: number; by?: string; item?: string; id?: string; kx?: number; kz?: number };
       const mine = d.id === conn.playerId;
       switch (kind) {
+        case 'playerHit':
+          if (mine) {
+            // shove the local player (we own movement) + screen feedback for the victim
+            player.velocity.x += d.kx ?? 0;
+            player.velocity.z += d.kz ?? 0;
+            flashHurt();
+          } else if (d.id) {
+            net?.flashRemotePlayer(d.id); // others see the victim flash red
+          }
+          break;
+        case 'baseHit':
+          showBaseAlert();
+          break;
         case 'buildStart':
           chat.addMessage(`— Wave ${d.wave ?? '?'}: build your defences! —`);
           break;
@@ -892,6 +933,13 @@ async function main(): Promise<void> {
     eye.set(player.position.x, player.position.y + EYE_HEIGHT, player.position.z);
     lookDir(player.yaw, player.pitch, dir);
     updateCamera();
+    if (camShake > 0) {
+      const cam = engine.camera; // jitter the camera a touch when the local player is hit (~0.2s)
+      cam.position.x += (Math.random() - 0.5) * camShake;
+      cam.position.y += (Math.random() - 0.5) * camShake;
+      cam.position.z += (Math.random() - 0.5) * camShake;
+      camShake = Math.max(0, camShake - dt * 0.8);
+    }
     chunks.update(player.position);
     engine.tickAutoResolution(dt); // dynamic resolution toward a smooth frame rate
     if (net) {

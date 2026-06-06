@@ -873,6 +873,59 @@
   display: none;
 }
 
+/* combat feedback (Pass 1): hurt vignette, base-attack alert, base-bar flash */
+#hit-vignette {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(ellipse at center, rgba(180, 0, 0, 0) 45%, rgba(190, 10, 10, 0.55) 100%);
+}
+#hit-vignette.show {
+  animation: hitVignette 0.24s ease-out;
+}
+@keyframes hitVignette {
+  0% { opacity: 0.9; }
+  100% { opacity: 0; }
+}
+
+#base-alert {
+  position: fixed;
+  top: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  padding: 7px 18px;
+  border-radius: 8px;
+  font-size: 17px;
+  font-weight: bold;
+  white-space: nowrap;
+  color: #ffdede;
+  background: rgba(120, 20, 20, 0.82);
+  border: 1px solid rgba(255, 120, 120, 0.6);
+  text-shadow: 0 1px 3px #000;
+  pointer-events: none;
+}
+#base-alert.show {
+  animation: baseAlertPulse 0.5s ease-in-out 0s 3;
+}
+#base-alert.hidden {
+  display: none;
+}
+@keyframes baseAlertPulse {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.04); }
+}
+
+.mp-bar-fill.mp-flash {
+  animation: baseBarFlash 0.5s ease-out;
+}
+@keyframes baseBarFlash {
+  0% { background: #ff5a5a !important; box-shadow: 0 0 12px #ff5a5a; }
+  100% { box-shadow: none; }
+}
+
 .mp-hostpanel {
   position: fixed;
   inset: 0;

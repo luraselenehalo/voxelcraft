@@ -51,4 +51,15 @@ export class Audio {
   place(): void {
     this.blip(320, 0.1, 'triangle', 0.14);
   }
+
+  /** Took damage — a short low "ow". */
+  hurt(): void {
+    this.blip(140, 0.18, 'sawtooth', 0.16);
+  }
+
+  /** Base under attack — a brief urgent two-tone warning. */
+  warn(): void {
+    this.blip(440, 0.14, 'square', 0.14);
+    this.blip(300, 0.22, 'square', 0.12);
+  }
 }

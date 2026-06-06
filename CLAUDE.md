@@ -82,7 +82,14 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 - หมายเหตุ: preview แบบ headless อาจ throttle requestAnimationFrame (เกมหยุดนิ่ง frame=0) ถ้าแท็บไม่ active — เป็นเรื่อง env ไม่ใช่บั๊กโค้ด
 
 ## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
-สถานะ: **M0–M8 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls + M7 mobile + M8 packaging exe) — M9 (polish) ยังไม่ทำ
+สถานะ: **M0–M8 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls + M7 mobile + M8 packaging exe) + **M9 Pass 1 (bugfix + combat feel) เสร็จ** — Pass 2 (economy/shop) ถัดไป
+- M9 Pass 1 ที่ทำแล้ว (rendering bug + combat feedback):
+  - **god-ray darkening bug (root cause):** composite pass ใน `core/GodRays.ts` คัด scene จาก RT (three บังคับ non-XR RT = LinearSRGB → ไม่ encode) แล้ววาดลง canvas ด้วย custom ShaderMaterial ที่ **ไม่มี sRGB OETF** (ไม่มี `#include <colorspace_fragment>`) — ขณะที่วัสดุปกติทุกตัวที่วาดลง canvas โดน OETF (จาก `outputColorSpace=SRGB`, ไม่ถูก gate ด้วย `ColorManagement.enabled=false`). ผล: มองทางดวงอาทิตย์ (god rays ติด) = ทั้งจอ linear = มืด/อิ่มสีขึ้น, มองทางอื่น = วาดตรง = ซีดปกติ. **แก้:** เติม `#include <colorspace_fragment>` ปลาย composite shader (บวก glow ใน linear ก่อน encode = ถูกต้องกว่า)
+  - **nametag:** `net/Nametag.ts` = THREE.Sprite + canvas texture (หันหากล้องเอง, depthTest off), ลอยเหนือหัว remote ทุกคน: ชื่อ + แถว `⚔️kills ✅qCorrect`. ผูกชีพกับ avatar ใน `RemotePlayers` (ผี/dead ไม่ถูก render → nametag หายเอง). stats มาจาก snapshot (เพิ่ม `kills`/`qCorrect` ใน `PlayerSnapshot`)
+  - **host creative inventory:** `toggleInventory` guard เป็น `net && net.role!=='host'` (host เปิด E ได้, survival ใช้ item strip)
+  - **player hit feedback:** server `damagePlayer(pid,dmg,fromX,fromZ)` คำนวณ knockback แล้ว broadcast event `playerHit{id,kx,kz,hp}` (client เจ้าตัวบวกเข้า `player.velocity` เอง = client owns movement); เจ้าตัวได้ vignette `#hit-vignette` + camera shake (`camShake` decay ใน main loop) + `audio.hurt()`; คนอื่นเห็น `Avatar.flashHit()` (tint แดง→base, เก็บ base color ครั้งเดียว). `ZOMBIE.knockbackToPlayer` ใน gameRules
+  - **base hit feedback:** server `damageBase` broadcast event `baseHit` แบบ throttle (`BASE_ALERT_COOLDOWN_SEC`); client `#base-alert` banner + `BaseHPBar.flash()` + `audio.warn()`
+  - **ทดสอบ:** `scripts/p1-feedback.ts` (playerHit knockback dir/mag + hp drop + snapshot stats + baseHit throttle) ผ่าน; m4-smoke/combat/death/host/reconnect ยังผ่านครบ. *god-ray ต้องเช็คตาบน desktop Fancy จริง (preview headless canvas เป็น 1×1)*
 - M8 ที่ทำแล้ว (packaging "double-click & play"):
   - `npm run build:host` → `dist-host/` (server bundle `voxelcraft-host.cjs` จาก esbuild, `public/`=client, `questions.csv`, `start-game.bat`, `README.txt`); `npm run build:host:exe` สร้าง `VoxelCraft-Host.exe` ด้วย
   - **exe = Node SEA** (ไม่ใช่ pkg — pkg offline พยายาม compile node จาก source แล้วล้ม): ใช้ node binary ในเครื่อง (ไม่ดาวน์โหลด), `--experimental-sea-config` → blob → copy node → `postject` inject (devDep). client/questions วางข้างๆ exe (ไม่ฝัง) → รันแบบ unsigned (ok สำหรับห้องเรียน)

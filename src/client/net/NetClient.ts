@@ -118,6 +118,11 @@ export class NetClient {
     this.remotes.setRoster(players);
   }
 
+  /** Flash a remote player's body red (they were hit). */
+  flashRemotePlayer(id: string): void {
+    this.remotes.flashHit(id);
+  }
+
   update(dt: number): void {
     const now = performance.now();
     this.moveAccum += dt * 1000;

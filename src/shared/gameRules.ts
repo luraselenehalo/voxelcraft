@@ -20,7 +20,12 @@ export const ZOMBIE = {
   damageToPlayer: 4,
   damageToBase: 5,
   attackIntervalSec: 1.5,
+  knockbackToPlayer: 5, // horizontal impulse (blocks/sec) shoved into the victim away from the zombie
 } as const;
+
+// How often everyone gets the "base under attack" alert (banner + sound + bar flash),
+// regardless of how many zombies are actually chewing on it. Throttled server-side.
+export const BASE_ALERT_COOLDOWN_SEC = 4;
 
 // M3 zombie simulation (pre-wave; M4 scales these per wave via waveConfig).
 export const ZOMBIE_SIM = {

@@ -46,6 +46,8 @@ export interface PlayerSnapshot {
   role: Role;
   dead: boolean;
   anim: string;
+  kills: number; // zombies slain (shown in the nametag stat row)
+  qCorrect: number; // quiz questions answered correctly (nametag stat row)
 }
 
 export interface ZombieSnapshot {

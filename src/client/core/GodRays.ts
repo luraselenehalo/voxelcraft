@@ -49,22 +49,32 @@ export class GodRays {
         uniform vec3 uColor;
         varying vec2 vUv;
         void main() {
+          // the scene was rendered to a render target in LINEAR space (three forces
+          // LinearSRGB output for non-XR targets), so we accumulate / add light in
+          // linear here, then sRGB-encode at the very end via <colorspace_fragment>
+          // — the same OETF every normal material applies when drawing to the canvas.
+          // WITHOUT that encode the composited frame is shown un-gamma-corrected
+          // (noticeably darker + more saturated) whenever the god rays kick in.
           vec3 base = texture2D(tScene, vUv).rgb;
-          if (uIntensity <= 0.0) { gl_FragColor = vec4(base, 1.0); return; }
-          vec2 delta = (vUv - uSun) * (uDensity / float(${SAMPLES}));
-          vec2 uv = vUv;
-          float illum = 1.0;
-          float ray = 0.0;
-          for (int i = 0; i < ${SAMPLES}; i++) {
-            uv -= delta;
-            vec3 s = texture2D(tScene, clamp(uv, 0.0, 1.0)).rgb;
-            // accumulate a SCALAR amount of light (only bright sky/sun above threshold)
-            ray += max(0.0, dot(s, vec3(0.299, 0.587, 0.114)) - uThreshold) * illum;
-            illum *= uDecay;
+          vec3 col = base;
+          if (uIntensity > 0.0) {
+            vec2 delta = (vUv - uSun) * (uDensity / float(${SAMPLES}));
+            vec2 uv = vUv;
+            float illum = 1.0;
+            float ray = 0.0;
+            for (int i = 0; i < ${SAMPLES}; i++) {
+              uv -= delta;
+              vec3 s = texture2D(tScene, clamp(uv, 0.0, 1.0)).rgb;
+              // accumulate a SCALAR amount of light (only bright sky/sun above threshold)
+              ray += max(0.0, dot(s, vec3(0.299, 0.587, 0.114)) - uThreshold) * illum;
+              illum *= uDecay;
+            }
+            // warm, clamped additive — keeps block colours intact and never blinds
+            float add = min(ray * uWeight, uMaxAdd) * uIntensity;
+            col = base + uColor * add;
           }
-          // warm, clamped additive — keeps block colours intact and never blinds
-          float add = min(ray * uWeight, uMaxAdd) * uIntensity;
-          gl_FragColor = vec4(base + uColor * add, 1.0);
+          gl_FragColor = vec4(col, 1.0);
+          #include <colorspace_fragment>
         }
       `,
       depthTest: false,

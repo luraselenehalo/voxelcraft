@@ -98,7 +98,7 @@ export class ZombieAI {
     dt: number,
     players: ZTarget[],
     now: number,
-    onPlayerHit: (playerId: string, dmg: number) => void,
+    onPlayerHit: (playerId: string, dmg: number, fromX: number, fromZ: number) => void,
     onBaseHit: (dmg: number) => void,
   ): void {
     // trickle the wave in, capped at maxAlive concurrent
@@ -153,7 +153,7 @@ export class ZombieAI {
       if (dist <= reach && now - z.lastAttack >= ZOMBIE.attackIntervalSec) {
         z.lastAttack = now;
         if (tpid === null) onBaseHit(ZOMBIE.damageToBase);
-        else onPlayerHit(tpid, ZOMBIE.damageToPlayer);
+        else onPlayerHit(tpid, ZOMBIE.damageToPlayer, z.position.x, z.position.z);
       }
     }
   }

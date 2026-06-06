@@ -5,8 +5,11 @@
 
 import * as THREE from 'three';
 import { Avatar } from '../player/Avatar';
+import { Nametag } from './Nametag';
 import type { LobbyPlayer, PlayerSnapshot } from '../../shared/protocol';
 import { INTERP_DELAY_MS } from '../../shared/gameRules';
+
+const NAMETAG_HEIGHT = 2.35; // blocks above the avatar's feet
 
 interface Sample {
   t: number;
@@ -19,6 +22,7 @@ interface Sample {
 
 interface Remote {
   avatar: Avatar;
+  nametag: Nametag;
   buf: Sample[];
   lastPos: THREE.Vector3;
   skin: string;
@@ -62,8 +66,14 @@ export class RemotePlayers {
       if (!r) r = this.create(p.id);
       r.buf.push({ t: nowMs, x: p.pos[0], y: p.pos[1], z: p.pos[2], yaw: p.yaw, pitch: p.pitch });
       if (r.buf.length > 24) r.buf.shift();
+      r.nametag.setText(this.roster.get(p.id)?.name ?? '', p.kills, p.qCorrect);
     }
     for (const id of [...this.map.keys()]) if (!seen.has(id)) this.remove(id);
+  }
+
+  /** Flash a remote player's body red (they took a hit). No-op if not rendered. */
+  flashHit(id: string): void {
+    this.map.get(id)?.avatar.flashHit();
   }
 
   private create(id: string): Remote {
@@ -71,7 +81,7 @@ export class RemotePlayers {
     const skin = this.roster.get(id)?.skin ?? 'classic';
     avatar.rebuild({ skinId: skin, slim: false });
     avatar.setVisible(true);
-    const r: Remote = { avatar, buf: [], lastPos: new THREE.Vector3(), skin };
+    const r: Remote = { avatar, nametag: new Nametag(this.scene), buf: [], lastPos: new THREE.Vector3(), skin };
     this.map.set(id, r);
     return r;
   }
@@ -80,6 +90,7 @@ export class RemotePlayers {
     const r = this.map.get(id);
     if (!r) return;
     r.avatar.remove();
+    r.nametag.dispose();
     this.map.delete(id);
   }
 
@@ -93,6 +104,7 @@ export class RemotePlayers {
       const speed = Math.min(8, this.tmp.distanceTo(r.lastPos) / Math.max(dt, 1e-3));
       r.lastPos.copy(this.tmp);
       r.avatar.update(dt, this.tmp, s.yaw, s.pitch, speed, true);
+      r.nametag.setPosition(s.x, s.y + NAMETAG_HEIGHT, s.z);
     }
   }
 

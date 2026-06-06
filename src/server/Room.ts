@@ -27,6 +27,8 @@ import {
   SNAPSHOT_HZ,
   SERVER_TICK_HZ,
   SWORD,
+  ZOMBIE,
+  BASE_ALERT_COOLDOWN_SEC,
   BUILD_PHASE_SEC,
   MAX_WAVE,
   waveConfig,
@@ -133,6 +135,7 @@ export class Room {
   private seq = 0;
   private timeOfDay = 0.3;
   private baseHp = BASE_HP;
+  private lastBaseAlert = -BASE_ALERT_COOLDOWN_SEC; // throttle the "base under attack" alert
   private elapsed = 0;
   private tickCount = 0;
 
@@ -722,7 +725,7 @@ export class Room {
         dt,
         targets,
         this.elapsed,
-        (pid, dmg) => this.damagePlayer(pid, dmg),
+        (pid, dmg, fx, fz) => this.damagePlayer(pid, dmg, fx, fz),
         (dmg) => this.damageBase(dmg),
       );
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
@@ -746,13 +749,29 @@ export class Room {
 
   private damageBase(dmg: number): void {
     this.baseHp = Math.max(0, this.baseHp - dmg);
+    // everyone gets a throttled "base under attack" alert (banner + sound + bar flash)
+    if (this.baseHp > 0 && this.elapsed - this.lastBaseAlert >= BASE_ALERT_COOLDOWN_SEC) {
+      this.lastBaseAlert = this.elapsed;
+      this.broadcast({ t: 'event', kind: 'baseHit', data: { baseHp: this.baseHp } });
+    }
     if (this.baseHp <= 0) this.endGame(false);
   }
 
-  private damagePlayer(pid: string, dmg: number): void {
+  private damagePlayer(pid: string, dmg: number, fromX = 0, fromZ = 0): void {
     const c = this.clients.get(pid);
     if (!c || c.role === 'host' || c.ghost || c.hp <= 0) return; // host is immortal; ghosts are already down
     c.hp = Math.max(0, c.hp - dmg);
+    // shove the victim away from the zombie (the client owns movement, so we send the
+    // impulse and it integrates it — same pattern as a position correction)
+    const dx = c.x - fromX;
+    const dz = c.z - fromZ;
+    const d = Math.hypot(dx, dz) || 1;
+    const k = ZOMBIE.knockbackToPlayer;
+    this.broadcast({
+      t: 'event',
+      kind: 'playerHit',
+      data: { id: pid, kx: (dx / d) * k, kz: (dz / d) * k, hp: c.hp },
+    });
     if (c.hp <= 0) {
       // death → ghost spectator until the wave ends (no instant respawn)
       c.ghost = true;
@@ -810,6 +829,8 @@ export class Room {
         role: c.role,
         dead: c.ghost,
         anim: c.anim,
+        kills: c.statKills,
+        qCorrect: c.statQCorrect,
       });
     }
     return out;

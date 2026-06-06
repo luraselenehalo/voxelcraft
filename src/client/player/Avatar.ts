@@ -10,6 +10,8 @@ export interface AvatarSkin {
 
 const MAX_SWING = 0.85; // peak limb angle (rad) at full speed
 const HEAD_LIMIT = 1.2; // how far the head can turn relative to the body (rad)
+const FLASH_SEC = 0.32; // how long the hurt-flash tint lasts
+const FLASH_COLOR = new THREE.Color(1, 0.12, 0.12);
 
 function normalizeAngle(a: number): number {
   while (a > Math.PI) a -= Math.PI * 2;
@@ -35,6 +37,9 @@ export class Avatar {
   private amp = 0;
   private bodyYaw = 0;
   private initialized = false;
+  // hurt flash: tint every material toward red, then ease back to its captured base colour
+  private flashTimer = 0;
+  private flashParts: { mat: THREE.Material & { color: THREE.Color }; base: THREE.Color }[] | null = null;
 
   constructor(private readonly scene: THREE.Scene) {}
 
@@ -48,6 +53,8 @@ export class Avatar {
         ? buildTexturedPlayerModel(skinTextureFromDataURL(settings.customSkin), settings.slim)
         : buildPlayerModel(settings.skinId, settings.slim);
     this.group = g;
+    this.flashParts = null; // material set changed → re-capture base colours on the next flash
+    this.flashTimer = 0;
     this.limbs = (g.userData.limbs as THREE.Object3D[]) ?? [];
     this.head = (g.userData.head as THREE.Object3D) ?? null;
     g.visible = false;
@@ -67,6 +74,8 @@ export class Avatar {
     this.limbs = [];
     this.head = null;
     this.initialized = false;
+    this.flashParts = null;
+    this.flashTimer = 0;
   }
 
   /** `speed` = horizontal blocks/sec; `onGround` gates the walk cycle. */
@@ -104,6 +113,35 @@ export class Avatar {
     if (this.limbs[1]) this.limbs[1].rotation.x = -a;
     if (this.limbs[2]) this.limbs[2].rotation.x = -a;
     if (this.limbs[3]) this.limbs[3].rotation.x = a;
+
+    this.tickFlash(dt);
+  }
+
+  /** Tint the whole body red, then fade back to normal (took a hit; others see it). */
+  flashHit(): void {
+    const g = this.group;
+    if (!g) return;
+    if (!this.flashParts) {
+      // capture each material's normal colour once (so we can ease back to it)
+      const parts: { mat: THREE.Material & { color: THREE.Color }; base: THREE.Color }[] = [];
+      g.traverse((o) => {
+        if (!(o instanceof THREE.Mesh)) return;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          const cm = m as THREE.Material & { color?: THREE.Color };
+          if (cm.color instanceof THREE.Color) parts.push({ mat: cm as THREE.Material & { color: THREE.Color }, base: cm.color.clone() });
+        }
+      });
+      this.flashParts = parts;
+    }
+    this.flashTimer = FLASH_SEC;
+  }
+
+  private tickFlash(dt: number): void {
+    if (this.flashTimer <= 0 || !this.flashParts) return;
+    this.flashTimer = Math.max(0, this.flashTimer - dt);
+    const k = this.flashTimer / FLASH_SEC; // 1 at the hit → 0 when restored
+    for (const p of this.flashParts) p.mat.color.copy(p.base).lerp(FLASH_COLOR, k);
   }
 
   private dispose(group: THREE.Group): void {
