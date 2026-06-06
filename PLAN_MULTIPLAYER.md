@@ -43,7 +43,17 @@ build: `tsc --noEmit && tsc -p tsconfig.server.json && vite build`
 | **M4** | **เวฟ + ป๊อปควิซ (CSV) + airdrop + ระบบไอเทม survival** | ✅ |
 | **M5** | death → ghost spectator → bonus questions → respawn (starting loadout) at wave end | ✅ |
 | **M6** | host: immortal + creative flight/build, sticky role, anti-fly, control panel UI | ✅ |
-| **M7** | polish: เสียง/เอฟเฟกต์เวฟ, miniboss, leaderboard, end-game stats | ⬜ |
+| **M7** | 100% mobile: touch controls, ≥48px tap targets, Wake Lock, force Fast, visibility pause, rotate hint | ✅ |
+| **M8** | polish: เสียง/เอฟเฟกต์เวฟ, miniboss, leaderboard, end-game stats | ⬜ |
+
+### M7 — mobile (เสร็จ)
+- **touch controls** (`ui/TouchControls.ts`): left virtual joystick (analog → `Input.moveX/moveY`), right-side drag = look (`Input.addLook`), big buttons attack/place/jump(hold→`Space`)/pause — ทุกปุ่ม ≥48px. multi-touch แยกตาม identifier + โซนที่เริ่มแตะ
+- `Input.touch` mode: ไม่ใช้ pointer lock; `requestLock` no-op; main `engaged = panel==='none' && coopModal==='none'` แทน `locked`
+- **≥48px**: quiz `.mp-q-choice min-height:48px` + ปุ่มทัชทั้งหมด
+- **Wake Lock** (`core/WakeLock.ts`): ขอตอนเข้าเล่น, re-acquire ตอน visibilitychange→visible, ปล่อยตอนออก
+- **force Fast บนมือถือ**: `isMobile()` ใน `DeviceProfile` (+ `?touch=1` override สำหรับ QA), `applySettings` บังคับ `fancy=false`
+- **visibilitychange**: `Engine.frame` ข้าม render เมื่อ `document.hidden` (clock เก็บ `last` → dt clamped ตอนกลับ ไม่ spike); co-op resync จาก snapshot stream เอง
+- **rotate hint**: overlay `#rotate-hint` โชว์ตอน mobile+portrait, ซ่อนตอน landscape (ฟังก์ `resize`/`orientationchange`)
 
 ### M5 — death / ghost / respawn (เสร็จ)
 - HP 0 → `ghost` spectator (free-fly **noclip** ทะลุกำแพง, ทุบ/วาง/ใช้ไอเทม/เก็บลังไม่ได้, ซอมบี้เมิน, ซ่อนจากคนอื่น)

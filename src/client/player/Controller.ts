@@ -68,6 +68,9 @@ export class Controller {
     if (input.isDown('KeyS')) this.wish.sub(this.fwd);
     if (input.isDown('KeyD')) this.wish.add(this.rgt);
     if (input.isDown('KeyA')) this.wish.sub(this.rgt);
+    // analog joystick (touch): forward = moveY, strafe-right = moveX
+    if (input.moveY !== 0) this.wish.addScaledVector(this.fwd, input.moveY);
+    if (input.moveX !== 0) this.wish.addScaledVector(this.rgt, input.moveX);
     if (this.wish.lengthSq() > 0) this.wish.normalize();
 
     // double-tap W → latch sprint until W is released

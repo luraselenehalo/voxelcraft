@@ -10,7 +10,9 @@ import { Atmosphere } from './core/Atmosphere';
 import { Sky } from './core/Sky';
 import { CandleLights } from './core/CandleLights';
 import { Particles } from './core/Particles';
-import { detectQuality } from './core/DeviceProfile';
+import { detectQuality, isMobile } from './core/DeviceProfile';
+import { WakeLock } from './core/WakeLock';
+import { TouchControls } from './ui/TouchControls';
 import type { Settings } from './core/Settings';
 
 import { World } from './world/World';
@@ -74,6 +76,10 @@ async function main(): Promise<void> {
   const atlas = buildAtlas();
   const engine = new Engine(app);
   const input = new Input(engine.domElement);
+  const mobile = isMobile();
+  input.touch = mobile;
+  if (mobile) document.body.classList.add('mobile');
+  const wakeLock = new WakeLock(); // keep the screen on during play (mobile especially)
   const audio = new Audio();
   const atmosphere = new Atmosphere();
   const sky = new Sky(engine.scene);
@@ -187,7 +193,7 @@ async function main(): Promise<void> {
     engine.setFog(far * 0.5, far);
   };
   const applySettings = (s: Settings): void => {
-    const fancy = s.fancy;
+    const fancy = s.fancy && !mobile; // mobile is forced to the Fast preset (weak GPUs)
     // graphics quality
     chunks.setSmoothLighting(fancy);
     engine.setSunShadows(fancy);
@@ -234,9 +240,11 @@ async function main(): Promise<void> {
     hud.setVisible(true);
     input.requestLock();
     audio.resume();
+    wakeLock.enable();
   };
 
   const backToTitle = (): void => {
+    wakeLock.disable();
     // leaving a co-op session: the arena replaced the single-player world and a live
     // NetClient is still streaming — a full reload is the clean, safe teardown (the
     // game-over path does the same). Without it, single-player afterward stays in co-op mode.
@@ -616,6 +624,7 @@ async function main(): Promise<void> {
     hud.setVisible(true);
     input.requestLock();
     audio.resume();
+    wakeLock.enable();
   };
   const dir = new THREE.Vector3(); // look direction (from the player's eye)
   const eye = new THREE.Vector3();
@@ -825,6 +834,41 @@ async function main(): Promise<void> {
     };
   }
 
+  // --- touch controls (phones/tablets): joystick + look-drag + action buttons ---
+  const touchControls = mobile
+    ? new TouchControls(app, input, {
+        onAttack: () => {
+          tryBreak();
+          triggerSwing();
+        },
+        onPlace: () => {
+          tryPlace();
+          triggerSwing();
+        },
+        onPause: () => {
+          if (screen === 'playing' && panel === 'none' && coopModal === 'none') {
+            pauseMenu.show();
+            panel = 'pause';
+          }
+        },
+      })
+    : null;
+
+  // --- landscape rotate hint (mobile, portrait) ---
+  const rotateHint = document.createElement('div');
+  rotateHint.id = 'rotate-hint';
+  rotateHint.className = 'hidden';
+  rotateHint.innerHTML = '<div class="rotate-icon">📱↻</div><div>Rotate to landscape for the best experience</div>';
+  app.appendChild(rotateHint);
+  const updateRotateHint = (): void => {
+    rotateHint.classList.toggle('hidden', !(mobile && window.innerHeight > window.innerWidth));
+  };
+  if (mobile) {
+    window.addEventListener('resize', updateRotateHint);
+    window.addEventListener('orientationchange', updateRotateHint);
+    updateRotateHint();
+  }
+
   // Teacher opens the page with ?host=1 → straight to the host landing screen.
   if (new URLSearchParams(location.search).get('host') === '1') {
     mp.openHost();
@@ -834,7 +878,10 @@ async function main(): Promise<void> {
 
   // ---------------- main loop ----------------
   engine.start((dt) => {
-    const active = screen === 'playing' && input.locked && !chat.isOpen && !net?.paused;
+    // touch devices have no pointer lock — "engaged" means playing with no panel/modal open
+    const engaged = input.touch ? panel === 'none' && coopModal === 'none' : input.locked;
+    const active = screen === 'playing' && engaged && !chat.isOpen && !net?.paused;
+    if (touchControls) touchControls.setVisible(active && !questionActive);
 
     if (active) {
       controller.update(dt);

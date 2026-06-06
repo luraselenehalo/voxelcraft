@@ -11,6 +11,22 @@ export interface QualityPreset {
   tier: 'low' | 'medium' | 'high' | 'ultra';
 }
 
+/**
+ * True on phones/tablets — a coarse (touch) primary pointer, or a mobile UA.
+ * Drives on-screen touch controls + forcing the Fast graphics preset.
+ */
+export function isMobile(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  // QA override: ?touch=1 forces the touch UI on any device (test mobile controls on desktop)
+  if (typeof location !== 'undefined' && /[?&]touch=1\b/.test(location.search)) return true;
+  const ua = (navigator.userAgent ?? '').toLowerCase();
+  if (/android|iphone|ipad|ipod|mobile|silk|kindle/.test(ua)) return true;
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  const touch = (navigator.maxTouchPoints ?? 0) > 0 || 'ontouchstart' in window;
+  // iPadOS reports a desktop UA but is touch-only with many touch points
+  return coarse && touch;
+}
+
 function gpuRenderer(): string {
   try {
     const canvas = document.createElement('canvas');

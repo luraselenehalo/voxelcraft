@@ -82,7 +82,14 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 - หมายเหตุ: preview แบบ headless อาจ throttle requestAnimationFrame (เกมหยุดนิ่ง frame=0) ถ้าแท็บไม่ active — เป็นเรื่อง env ไม่ใช่บั๊กโค้ด
 
 ## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
-สถานะ: **M0–M6 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls/immortal/anti-fly) — M7 (polish) ยังไม่ทำ
+สถานะ: **M0–M7 เสร็จ** (M4 เวฟ/คำถาม/airdrop/ไอเทม + M5 ตาย→ผี→เกิดใหม่ + M6 host controls/immortal/anti-fly + M7 mobile 100%) — M8 (polish) ยังไม่ทำ
+- M7 ที่ทำแล้ว (mobile 100%):
+  - **touch controls** `ui/TouchControls.ts`: จอยซ้าย (อนาล็อก→`Input.moveX/moveY`), ลากขวา=มอง (`Input.addLook`), ปุ่มใหญ่ attack/place/jump(กด=`Space`)/pause ≥48px. multi-touch แยกตาม identifier + โซนเริ่มแตะ
+  - `Input.touch` mode (ไม่มี pointer lock; `requestLock` no-op); main ใช้ `engaged = panel==='none' && coopModal==='none'` แทน `locked`; `Controller` บวก `moveX/moveY` เข้ากับ wish
+  - **Wake Lock** `core/WakeLock.ts` (ขอตอนเล่น, re-acquire ตอนกลับมา foreground); **force Fast** บนมือถือ (`isMobile()` ใน `DeviceProfile` + `?touch=1` QA override, `applySettings` บังคับ `fancy=false`)
+  - **visibilitychange**: `Engine.frame` ข้าม render เมื่อ `document.hidden` (clock เก็บ `last`→dt clamped ตอนกลับ ไม่ spike); resync จาก snapshot เอง
+  - **rotate hint** `#rotate-hint` (mobile+portrait), quiz/ปุ่มทัช ≥48px, viewport-fit=cover ใน index.html
+  - **ทดสอบ:** ไม่มี headless WS (mobile=client-only); ตรวจใน preview ด้วย `?touch=1` (preview emulate touch ไม่ได้) — joystick/ปุ่ม/rotate hint/force-Fast/visibility pause ผ่าน; desktop ไม่กระทบ
 - M5/M6 ที่ทำแล้ว (death/ghost + host):
   - **ตาย→ผี (M5):** HP 0 → `c.ghost=true` (ไม่เกิดทันทีแล้ว). ผี = บินทะลุกำแพง (`player.noclip` ใน Controller), ทุบ/วาง/ใช้ไอเทม/เก็บลังไม่ได้ (guard `c.ghost`), ซอมบี้เมิน (hp 0 ไม่อยู่ใน targets), ซ่อนจาก snapshot คนอื่น (`RemotePlayers` ข้าม `p.dead`). ผีตอบ **bonus question** เดี่ยว (`offerGhostQuestions` ส่งเฉพาะตัว, cooldown `GHOST_QUESTION_COOLDOWN_SEC`) ถูก = ซ่อมฐาน `GHOST_BASE_REPAIR`. เกิดใหม่ตอน **จบเวฟ** (`respawnGhosts` ใน wave-clear + hostSkip) ด้วย `STARTING_LOADOUT` เท่านั้น (ตายมีต้นทุน). `question`/`questionResult` เพิ่ม flag `bonus`
   - **host immortal (M6):** guard ตรงๆ ใน `damagePlayer` (`c.role==='host'` → return) นอกเหนือจากซอมบี้ที่เมิน host อยู่แล้ว

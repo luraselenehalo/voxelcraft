@@ -6,6 +6,11 @@
 export class Input {
   private readonly down = new Set<string>();
   locked = false;
+  /** touch device: on-screen controls drive movement/look instead of pointer lock */
+  touch = false;
+  /** analog movement from a virtual joystick (-1..1): moveY forward+, moveX strafe-right+ */
+  moveX = 0;
+  moveY = 0;
   /** when a text field (chat) has focus, ignore all gameplay key handling */
   private captureText = false;
   private dx = 0;
@@ -40,7 +45,20 @@ export class Input {
   }
 
   requestLock(): void {
+    if (this.touch) return; // touch devices don't use pointer lock — on-screen controls instead
     this.element.requestPointerLock();
+  }
+
+  /** Inject look movement (used by touch drag); consumed alongside mouse delta. */
+  addLook(dx: number, dy: number): void {
+    this.dx += dx;
+    this.dy += dy;
+  }
+
+  /** Press/release a key programmatically (used by on-screen buttons, e.g. jump). */
+  setVirtualKey(code: string, down: boolean): void {
+    if (down) this.down.add(code);
+    else this.down.delete(code);
   }
 
   /** Route keys to a focused text field (chat) instead of gameplay. */

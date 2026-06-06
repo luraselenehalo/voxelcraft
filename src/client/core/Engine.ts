@@ -249,6 +249,14 @@ export class Engine {
 
   private frame = (): void => {
     if (!this.running) return;
+    // pause rendering while the tab/app is hidden (most browsers already throttle
+    // rAF to ~0; this also covers those that don't). The clock keeps its `last`, so
+    // the first frame back has a clamped dt — no physics spike or net-spam burst.
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.clock.tick(); // advance `last` so the resume dt is this frame, not the whole hidden span
+      requestAnimationFrame(this.frame);
+      return;
+    }
     const dt = this.clock.tick();
     this.update?.(dt);
     // Fancy god rays render the scene themselves (to a target, then composite);
