@@ -115,6 +115,7 @@ export type ClientMessage =
   | { t: 'host:start' }
   | { t: 'host:pause' }
   | { t: 'host:skip' }
+  | { t: 'host:question' } // host forces a team question now (during a wave)
   | { t: 'host:end' }
   | { t: 'host:kick'; playerId: string }
   | { t: 'host:difficulty'; difficulty: Difficulty };

@@ -31,7 +31,8 @@ export const BASE_ALERT_COOLDOWN_SEC = 4;
 export const ZOMBIE_SIM = {
   speed: 2.6, // blocks/sec toward the target
   hp: 20,
-  aggroRange: 44, // how far a zombie can "see" a player before falling back to the base
+  aggroRange: 44, // SIGHT range: a player this close triggers the targeting roll (once)
+  chaseRange: 64, // give up chasing a player past this distance → head back to the base
   attackRange: 1.5, // melee reach vs a player
   baseAttackRange: 5, // distance from the centre at which it starts hitting the base
   maxAlive: 8, // cap on simultaneous zombies (M3 has no waves yet)
@@ -299,6 +300,12 @@ export function cratesForTier(tier: RewardTier, players: number): number {
   return 0;
 }
 
+// ── zombie targeting (this milestone) ──
+// Zombies default to attacking the BASE. The FIRST time a survival player enters a
+// zombie's sight, it rolls once: this chance = switch to chasing that player; otherwise
+// ignore them and keep heading for the base (and never re-roll on that same player).
+export const ZOMBIE_TARGET_CHANCE = 0.5;
+
 // ── anti-tower griefing (Pass 2) ──
 // When a zombie can't reach its player target (e.g. someone pillared up on placed
 // blocks), it smashes the player-placed block in its way instead. It NEVER breaks
@@ -308,6 +315,15 @@ export const ZOMBIE_BLOCK_BREAK_SEC = 1.6; // time to chew through one placed bl
 
 // ── question flow ──
 export const QUESTION_DISCONNECT_SKIP_SEC = 5; // re-pick if the called-on player drops
+
+// ── mid-wave question scheduling (this milestone) ──
+// The team question now fires DURING a wave at random moments (the between-wave
+// question phase is gone). Each wave schedules 1–2 questions; each fires after a
+// random delay within the window below (also the gap between questions in a wave).
+export const QUESTIONS_PER_WAVE_MIN = 1;
+export const QUESTIONS_PER_WAVE_MAX = 2;
+export const QUESTION_DELAY_MIN_SEC = 8;
+export const QUESTION_DELAY_MAX_SEC = 22;
 
 // ── opt-in question accept flow (this milestone) ──
 // When the rotation picks a player they first get an ACCEPT prompt (not the question).

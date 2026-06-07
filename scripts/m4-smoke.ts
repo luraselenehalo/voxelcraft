@@ -120,47 +120,43 @@ async function main(): Promise<void> {
   await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build' && m.wave === 1, 4000, 'build phase');
   check(true, 'host:start → build phase (wave 1)');
 
-  let pickupTested = false;
-
-  // play all waves: skip build→wave, skip wave→question, answer, collect reward
+  // play all waves: skip build→wave, then skip wave→next prep. In wave 1, also force a
+  // MID-WAVE question (host:question), answer it, and collect the airdrop reward.
   for (let wave = 1; wave <= MAX_WAVE; wave++) {
     host.send({ t: 'host:skip' }); // build → wave
     await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'wave' && m.wave === wave, 4000, `wave ${wave}`);
-    host.send({ t: 'host:skip' }); // wave → question (opt-in: an accept prompt comes first)
-    const offer = (await player.waitFor((m) => m.t === 'questionOffer', 4000, `wave ${wave} offer`)) as Extract<
-      ServerMessage,
-      { t: 'questionOffer' }
-    >;
-    if (wave === 1) check(offer.targetPlayerId === myId, 'the only player is offered the question');
-    player.send({ t: 'acceptQuestion', qid: offer.qid }); // accept → the real question opens
-    const q = (await player.waitFor((m) => m.t === 'question' && m.id === offer.qid, 4000, `wave ${wave} question`)) as Extract<
-      ServerMessage,
-      { t: 'question' }
-    >;
-    if (wave === 1) {
-      check(q.targetPlayerId === myId, 'the accepter answers');
-      check(q.choices.length === 4, 'question has 4 choices');
-    }
-    player.send({ t: 'answer', questionId: q.id, choice: 0 });
-    const res = (await player.waitFor((m) => m.t === 'questionResult', 4000, `wave ${wave} result`)) as Extract<
-      ServerMessage,
-      { t: 'questionResult' }
-    >;
-    if (wave === 1) check(res.rewardTier >= 1, 'an answer yields a reward tier');
 
-    // first reward: prove airdrop pickup grows the inventory
-    if (!pickupTested) {
-      const snap = (await player.waitFor(
-        (m) => m.t === 'snapshot' && m.drops.length > 0,
-        4000,
-        'airdrop crates spawned',
-      )) as Extract<ServerMessage, { t: 'snapshot' }>;
+    if (wave === 1) {
+      host.send({ t: 'host:question' }); // force a mid-wave team question (opt-in accept prompt)
+      const offer = (await player.waitFor((m) => m.t === 'questionOffer', 4000, 'offer')) as Extract<
+        ServerMessage,
+        { t: 'questionOffer' }
+      >;
+      check(offer.targetPlayerId === myId, 'the only player is offered the question');
+      player.send({ t: 'acceptQuestion', qid: offer.qid });
+      const q = (await player.waitFor((m) => m.t === 'question' && m.id === offer.qid, 4000, 'question')) as Extract<
+        ServerMessage,
+        { t: 'question' }
+      >;
+      check(q.choices.length === 4, 'question has 4 choices');
+      player.send({ t: 'answer', questionId: q.id, choice: 0 });
+      const res = (await player.waitFor((m) => m.t === 'questionResult', 4000, 'result')) as Extract<
+        ServerMessage,
+        { t: 'questionResult' }
+      >;
+      check(res.rewardTier >= 1, 'answering yields a reward tier');
+
+      // the reward airdrop spawns mid-wave; collecting it grows the inventory
+      const snap = (await player.waitFor((m) => m.t === 'snapshot' && m.drops.length > 0, 4000, 'crates')) as Extract<
+        ServerMessage,
+        { t: 'snapshot' }
+      >;
       check(snap.drops.length > 0, `${snap.drops.length} airdrop crate(s) dropped`);
       const drop = snap.drops[0]!;
-      player.send({ t: 'move', pos: drop.pos, yaw: 0, pitch: 0, anim: '' }); // walk onto it
+      player.send({ t: 'move', pos: drop.pos, yaw: 0, pitch: 0, anim: '' });
       await sleep(60);
       player.send({ t: 'pickupDrop', dropId: drop.id });
-      const inv2 = (await player.waitFor((m) => m.t === 'inventory', 4000, 'inventory after pickup')) as Extract<
+      const inv2 = (await player.waitFor((m) => m.t === 'inventory', 4000, 'inv after pickup')) as Extract<
         ServerMessage,
         { t: 'inventory' }
       >;
@@ -173,19 +169,15 @@ async function main(): Promise<void> {
         a.repairKits > before.repairKits ||
         wlvl(a) > wlvl(before);
       check(grew, `collecting the ${drop.kind} crate grants an item`);
-      pickupTested = true;
     }
 
+    host.send({ t: 'host:skip' }); // wave → next prep (or victory after the last wave)
     if (wave < MAX_WAVE) {
-      await player.waitFor(
-        (m) => m.t === 'snapshot' && m.phase === 'build' && m.wave === wave + 1,
-        5000,
-        `wave ${wave + 1} build`,
-      );
+      await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build' && m.wave === wave + 1, 5000, `build ${wave + 1}`);
     }
   }
 
-  // after the last wave's question, the team wins
+  // after the last wave is cleared, the team wins
   const over = (await host.waitFor((m) => m.t === 'gameOver', 5000, 'game over')) as Extract<
     ServerMessage,
     { t: 'gameOver' }

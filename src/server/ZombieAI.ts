@@ -6,7 +6,7 @@
 import { moveAABB, type AABBBody } from '../shared/physics';
 import type { ServerWorld } from './ServerWorld';
 import { ARENA, ARENA_HALF } from '../shared/arena';
-import { ZOMBIE, ZOMBIE_SIM, ZOMBIE_STUCK_SEC, ZOMBIE_BLOCK_BREAK_SEC } from '../shared/gameRules';
+import { ZOMBIE, ZOMBIE_SIM, ZOMBIE_STUCK_SEC, ZOMBIE_BLOCK_BREAK_SEC, ZOMBIE_TARGET_CHANCE } from '../shared/gameRules';
 import { isSolid } from '../shared/registry';
 import type { ZombieSnapshot } from '../shared/protocol';
 
@@ -18,6 +18,9 @@ interface Zombie extends AABBBody {
   lastAttack: number;
   kx: number; // knockback velocity (decays)
   kz: number;
+  // targeting: default is the base; a player in sight triggers a one-time roll
+  targetPid: string | null; // current player target (null = head for the base)
+  decided: Set<string>; // players already rolled on (never re-roll the same one)
   // anti-tower: when a zombie can't reach its player, it smashes the placed block in its way
   stuckTime: number; // seconds it has been shoving fruitlessly toward a player
   breakKey: string | null; // the placed cell it's currently chewing
@@ -39,6 +42,8 @@ export class ZombieAI {
   private readonly zombies = new Map<number, Zombie>();
   private nextId = 1;
   private spawnTimer = 1;
+  /** targeting-roll RNG (injectable for deterministic tests; defaults to Math.random). */
+  rng: () => number = Math.random;
   // current wave parameters (set by beginWave)
   private toSpawn = 0;
   private waveHp: number = ZOMBIE_SIM.hp;
@@ -58,6 +63,11 @@ export class ZombieAI {
   /** True once every zombie of the current wave has spawned and been killed. */
   get cleared(): boolean {
     return this.toSpawn === 0 && this.zombies.size === 0;
+  }
+
+  /** Test-only: lightweight view of each zombie's position + current target. */
+  debugList(): { id: number; x: number; z: number; target: string | null }[] {
+    return [...this.zombies.values()].map((z) => ({ id: z.id, x: z.position.x, z: z.position.z, target: z.targetPid }));
   }
 
   /** Begin a wave: `count` zombies will trickle in, each with `hp`/`speed`. */
@@ -93,6 +103,8 @@ export class ZombieAI {
       lastAttack: 0,
       kx: 0,
       kz: 0,
+      targetPid: null, // default: head for the base until a sight-roll says otherwise
+      decided: new Set<string>(),
       stuckTime: 0,
       breakKey: null,
       breakProgress: 0,
@@ -119,24 +131,46 @@ export class ZombieAI {
       this.spawn();
     }
 
+    const sight2 = ZOMBIE_SIM.aggroRange * ZOMBIE_SIM.aggroRange;
+    const chase2 = ZOMBIE_SIM.chaseRange * ZOMBIE_SIM.chaseRange;
+    const byId = new Map(players.map((p) => [p.id, p]));
+
     for (const z of this.zombies.values()) {
-      // pick target: nearest player within aggro, else the base centre
+      // ── targeting: default = base; a player in sight triggers a ONE-TIME roll ──
+      // drop the current target if it's gone (died/ghost → not in `players`) or fled past chase range
+      if (z.targetPid) {
+        const cur = byId.get(z.targetPid);
+        if (!cur || (cur.x - z.position.x) ** 2 + (cur.z - z.position.z) ** 2 > chase2) z.targetPid = null;
+      }
+      // no target → roll on the nearest not-yet-decided player within sight (one roll)
+      if (!z.targetPid) {
+        let cand: ZTarget | null = null;
+        let candD = sight2;
+        for (const p of players) {
+          if (z.decided.has(p.id)) continue;
+          const d = (p.x - z.position.x) ** 2 + (p.z - z.position.z) ** 2;
+          if (d <= candD) {
+            candD = d;
+            cand = p;
+          }
+        }
+        if (cand) {
+          z.decided.add(cand.id); // decided forever — never re-roll this player (no flip-flop)
+          if (this.rng() < ZOMBIE_TARGET_CHANCE) z.targetPid = cand.id; // chase; else ignore (stay on base)
+        }
+      }
+
+      // resolve the target position: a committed player, else the base centre
       let tx = 0;
       let tz = 0;
       let ty = z.position.y;
       let tpid: string | null = null;
-      let best = ZOMBIE_SIM.aggroRange * ZOMBIE_SIM.aggroRange;
-      for (const p of players) {
-        const dx = p.x - z.position.x;
-        const dz = p.z - z.position.z;
-        const d = dx * dx + dz * dz;
-        if (d < best) {
-          best = d;
-          tx = p.x;
-          tz = p.z;
-          ty = p.y;
-          tpid = p.id;
-        }
+      if (z.targetPid) {
+        const p = byId.get(z.targetPid)!;
+        tx = p.x;
+        tz = p.z;
+        ty = p.y;
+        tpid = p.id;
       }
 
       const dx = tx - z.position.x;

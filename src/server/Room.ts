@@ -57,6 +57,10 @@ import {
   QUESTION_DECIDE_SEC,
   QUESTION_MAX_DECLINES,
   QUESTION_ACCEPT_BONUS,
+  QUESTIONS_PER_WAVE_MIN,
+  QUESTIONS_PER_WAVE_MAX,
+  QUESTION_DELAY_MIN_SEC,
+  QUESTION_DELAY_MAX_SEC,
   RECONNECT_GRACE_SEC,
   GHOST_BASE_REPAIR,
   GHOST_QUESTION_COOLDOWN_SEC,
@@ -136,6 +140,13 @@ function safeSend(ws: WebSocket, data: string): void {
   }
 }
 
+function randFloat(min: number, max: number): number {
+  return min + Math.random() * (max - min);
+}
+function randInt(min: number, max: number): number {
+  return Math.floor(randFloat(min, max + 1));
+}
+
 function sanitizeName(n: unknown): string {
   return String(n ?? '')
     .replace(/[^\w \-฀-๿]/g, '')
@@ -171,12 +182,16 @@ export class Room {
   private question: ActiveQuestion | null = null;
   private nextQid = 1;
   private askQueue: string[] = []; // fair rotation of who gets called on
+  // mid-wave question scheduling (questions fire DURING a wave now)
+  private qPending = 0; // team questions still to fire this wave
+  private qTimer = 0; // seconds until the next question fires
 
   constructor(code: string, seed: number, lanUrls: string[]) {
     this.code = code;
     this.seed = seed;
     this.lanUrls = lanUrls;
     console.log(`[room] question bank: ${this.bank.size} questions from ${this.bank.source}`);
+    if (process.env.VOXEL_TEST_ALWAYS_CHASE === '1') this.zombies.rng = () => 0; // tests: zombies always chase
     setInterval(() => this.tick(), Math.round(1000 / SERVER_TICK_HZ));
   }
 
@@ -351,7 +366,7 @@ export class Room {
           c.coins += coinsForKill(this.wave); // bounty scales with the wave
           this.sendInventory(c); // coins changed
         }
-        if (res !== 'miss') this.broadcast({ t: 'event', kind: res, data: { id: msg.targetId, by: c.id } });
+        if (res !== 'miss') this.broadcast({ t: 'event', kind: res, data: { id: msg.targetId, by: c.id, dmg: ws.damage } });
         break;
       }
       case 'break': {
@@ -446,6 +461,10 @@ export class Room {
       case 'host:skip':
         if (c.role === 'host') this.hostSkip();
         break;
+      case 'host:question':
+        // teacher forces a team question now (only mid-wave, none already active)
+        if (c.role === 'host' && this.phase === 'wave') this.startQuestion();
+        break;
       case 'host:end':
         if (c.role === 'host' && this.phase !== 'lobby') this.endGame(false);
         break;
@@ -473,7 +492,8 @@ export class Room {
 
   // ── phase machine ──
   private inGame(): boolean {
-    return this.phase === 'build' || this.phase === 'wave' || this.phase === 'question';
+    // 'question' is no longer a phase (questions fire mid-wave now)
+    return this.phase === 'build' || this.phase === 'wave';
   }
 
   private startGame(): void {
@@ -538,29 +558,24 @@ export class Room {
   private startWave(): void {
     this.phase = 'wave';
     this.phaseTimer = -1;
+    this.question = null;
     const cfg = waveConfig(this.wave, this.difficulty);
     this.zombies.beginWave(cfg.count, cfg.hp, cfg.speed);
+    // schedule 1–2 team questions to fire at random moments DURING this wave
+    // (VOXEL_TEST_NO_AUTO_Q disables auto-scheduling so tests can drive via host:question)
+    this.qPending = process.env.VOXEL_TEST_NO_AUTO_Q === '1' ? 0 : randInt(QUESTIONS_PER_WAVE_MIN, QUESTIONS_PER_WAVE_MAX);
+    this.qTimer = randFloat(QUESTION_DELAY_MIN_SEC, QUESTION_DELAY_MAX_SEC);
     this.broadcast({ t: 'event', kind: 'waveStart', data: { wave: this.wave, count: cfg.count } });
   }
 
-  /** Wave cleared → call on one player to answer for a team reward. */
-  /** Begin the between-wave team question with the OPT-IN accept flow. */
-  private startQuestion(): void {
+  /** Fire a team question NOW (mid-wave) using the OPT-IN accept flow. No-op if one is
+   *  already active or there's no eligible alive player / no question in the bank. */
+  private startQuestion(): boolean {
+    if (this.question || this.phase !== 'wave') return false;
     const order = this.aliveAskOrder(); // alive, connected, non-host, non-ghost — fair rotation
-    if (order.length === 0) {
-      // no alive survival players to ask → skip the question phase entirely
-      this.question = null;
-      this.advanceRound();
-      return;
-    }
+    if (order.length === 0) return false; // nobody alive to ask right now
     const q = this.bank.pick(waveConfig(this.wave, this.difficulty).level);
-    if (!q) {
-      // empty bank: nothing to ask → reduced reward, move on (no UI)
-      this.question = null;
-      this.resolveQuestion(false, null, null);
-      return;
-    }
-    this.phase = 'question';
+    if (!q) return false; // empty bank
     this.question = {
       q,
       qid: this.nextQid++,
@@ -574,6 +589,7 @@ export class Room {
       answered: false,
     };
     this.offerTo(0); // prompt the first player to accept
+    return true;
   }
 
   /** Send the accept prompt to order[from] (skipping anyone no longer eligible). */
@@ -734,6 +750,8 @@ export class Room {
     }
   }
 
+  /** Resolve the CURRENT mid-wave team question: reveal result, drop the reward crates,
+   *  clear it. The wave keeps running (this no longer advances the round). */
   private resolveQuestion(correct: boolean, answeredBy: string | null, q: Question | null, coinBonus = 0): void {
     const tier: RewardTier = correct ? 2 : 1; // full on a correct answer, reduced otherwise
     if (q) {
@@ -754,7 +772,8 @@ export class Room {
     const crates = cratesForTier(tier, Math.max(1, players));
     if (crates > 0) this.drops.spawnBatch(crates);
     this.question = null;
-    this.advanceRound();
+    // after a question resolves, schedule the next one (if this wave has more to give)
+    if (this.qPending > 0) this.qTimer = randFloat(QUESTION_DELAY_MIN_SEC, QUESTION_DELAY_MAX_SEC);
   }
 
   private advanceRound(): void {
@@ -834,12 +853,16 @@ export class Room {
 
   private hostSkip(): void {
     if (this.phase === 'build') this.startWave();
-    else if (this.phase === 'wave') {
-      this.zombies.reset();
-      this.startQuestion(); // skipping a wave ends it (ghosts respawn at the next prep, like a natural clear)
-    } else if (this.phase === 'question') {
-      this.resolveQuestion(false, null, this.question?.q ?? null);
-    }
+    else if (this.phase === 'wave') this.endWave(); // skip the wave → next prep
+  }
+
+  /** End the current wave: cancel any in-flight question, clear zombies, go to the next
+   *  round (→ prep, where ghosts respawn). Called on a natural clear or a host skip. */
+  private endWave(): void {
+    this.question = null;
+    this.qPending = 0;
+    this.zombies.reset();
+    this.advanceRound();
   }
 
   /** Fair-rotation order of the players who may be OFFERED the team question:
@@ -993,30 +1016,42 @@ export class Room {
         (x, y, z) => this.zombieBreakBlock(x, y, z),
       );
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
-      if (this.zombies.cleared) this.startQuestion(); // wave done → between-wave team question (ghosts excluded; respawn at next prep)
-    } else if (this.phase === 'question') {
-      const aq = this.question;
-      if (!aq) return;
-      if (aq.stage === 'offer') {
-        // disconnected / no-longer-eligible target → pass to the next immediately (no 10s wait)
-        if (!this.canBeOffered(aq.targetId)) {
-          this.offerTo(aq.idx + 1);
-          return;
-        }
-        aq.decideTimer -= dt;
-        this.phaseTimer = Math.max(0, aq.decideTimer);
-        if (aq.decideTimer <= 0) this.advanceOffer(true); // declined by timeout → next player
-      } else {
-        // answer stage
-        const target = this.clients.get(aq.targetId);
-        if (!target || !target.connected) {
-          this.resolveQuestion(false, null, aq.q); // the accepter dropped → unanswered (reduced)
-          return;
-        }
-        aq.answerTimer -= dt;
-        this.phaseTimer = Math.max(0, aq.answerTimer);
-        if (aq.answerTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out
+      this.stepQuestions(dt); // mid-wave team questions: schedule + drive the offer/answer flow
+      if (this.zombies.cleared) this.endWave(); // wave done → next prep (ghosts respawn there)
+    }
+  }
+
+  /** Mid-wave team questions: fire one when the timer is due (random window), then drive
+   *  the active question's offer/answer countdown. Runs every wave tick. */
+  private stepQuestions(dt: number): void {
+    const aq = this.question;
+    if (!aq) {
+      // none active → count down to the next scheduled one
+      if (this.qPending <= 0) return;
+      this.qTimer -= dt;
+      if (this.qTimer <= 0) {
+        if (this.startQuestion()) this.qPending--; // fired; retry shortly if nobody was alive
+        else this.qTimer = 3;
       }
+      return;
+    }
+    if (aq.stage === 'offer') {
+      // disconnected / no-longer-eligible target → pass to the next immediately (no 10s wait)
+      if (!this.canBeOffered(aq.targetId)) {
+        this.offerTo(aq.idx + 1);
+        return;
+      }
+      aq.decideTimer -= dt;
+      if (aq.decideTimer <= 0) this.advanceOffer(true); // declined by timeout → next player
+    } else {
+      // answer stage
+      const target = this.clients.get(aq.targetId);
+      if (!target || !target.connected) {
+        this.resolveQuestion(false, null, aq.q); // the accepter dropped → unanswered (reduced)
+        return;
+      }
+      aq.answerTimer -= dt;
+      if (aq.answerTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out
     }
   }
 
@@ -1132,7 +1167,7 @@ export class Room {
       baseHp: this.baseHp,
       wave: this.wave,
       phase: this.phase,
-      phaseTimer: this.phase === 'build' || this.phase === 'question' ? Math.max(0, this.phaseTimer) : -1,
+      phaseTimer: this.phase === 'build' ? Math.max(0, this.phaseTimer) : -1, // prep countdown (questions self-count client-side)
       paused: this.paused,
       timeOfDay: this.timeOfDay,
       skipVotes: tally.votes,

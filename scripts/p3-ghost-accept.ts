@@ -132,8 +132,8 @@ async function main(): Promise<void> {
   }
   check(bGhost, 'Bravo died → ghost');
 
-  // wave ends → team question. Ghost (Bravo) must be excluded; only Alpha is offered.
-  host.send({ t: 'host:skip' }); // wave → question
+  // force a mid-wave team question. Ghost (Bravo) must be excluded; only Alpha is offered.
+  host.send({ t: 'host:question' });
   const offer = (await A.waitFor((m) => m.t === 'questionOffer', 6000, 'offer')) as Extract<ServerMessage, { t: 'questionOffer' }>;
   check(offer.targetPlayerId === A.id, 'the alive player (Alpha) is offered the question');
   check(offer.targetPlayerId !== B.id, 'the ghost (Bravo) is NOT offered the question');

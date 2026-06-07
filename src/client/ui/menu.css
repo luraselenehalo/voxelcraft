@@ -606,10 +606,10 @@
   color: #d7e2ee;
 }
 
-/* bottom survival item strip (above the player HP bar) */
+/* quick-use strip (coins/potion/repair/armor/powerups) — above the HP bar + hotbar */
 .mp-invhud {
   position: fixed;
-  bottom: 104px;
+  bottom: 116px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;
@@ -653,14 +653,13 @@
   padding: 1px 4px;
 }
 
-/* between-wave quiz overlay */
+/* mid-wave quiz: anchored BOTTOM-RIGHT, compact + semi-transparent, never covers the
+   centre/crosshair (the player is mid-combat and can still see the world) */
 .mp-question {
   position: fixed;
-  inset: 0;
+  right: 12px;
+  bottom: 12px;
   z-index: 45;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   pointer-events: none;
 }
 .mp-question.hidden {
@@ -668,15 +667,15 @@
 }
 .mp-q-card {
   pointer-events: auto;
-  width: 520px;
-  max-width: 92vw;
-  padding: 20px 22px;
-  background: rgba(12, 18, 26, 0.94);
-  border: 2px solid #2b2e33;
+  width: 320px;
+  max-width: 84vw;
+  padding: 12px 14px;
+  background: rgba(12, 18, 26, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 10px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
   color: #fff;
-  text-align: center;
+  text-align: left;
 }
 .mp-q-who {
   font-size: 15px;
@@ -709,21 +708,22 @@
   margin: 4px 0 10px;
 }
 .mp-q-text {
-  font-size: 20px;
-  line-height: 1.35;
-  margin-bottom: 16px;
+  font-size: 15px;
+  line-height: 1.3;
+  margin-bottom: 10px;
 }
 .mp-q-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-columns: 1fr; /* stacked, full-width buttons — easy to click in the narrow panel */
+  gap: 6px;
 }
 .mp-q-choice {
   font-family: inherit;
-  font-size: 16px;
+  font-size: 14px;
   color: #fff;
   text-align: left;
-  padding: 12px 14px;
+  padding: 9px 12px;
+  min-height: 40px;
   background: #4a5568;
   border: 2px solid #2b2e33;
   border-radius: 6px;
@@ -1276,4 +1276,135 @@ body.mobile canvas {
   height: 50px;
   font-size: 18px;
   border-radius: 10px;
+}
+
+/* ===== this milestone: shop hint, 3-slot hotbar, pickup toasts ===== */
+
+/* prep-phase "open the shop" call-to-action (only shown during prep) */
+#shop-hint {
+  position: fixed;
+  top: 30%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  padding: 10px 22px;
+  border-radius: 12px;
+  font-size: 20px;
+  font-weight: bold;
+  white-space: nowrap;
+  color: #fff;
+  background: linear-gradient(180deg, rgba(40, 60, 90, 0.92), rgba(24, 36, 56, 0.92));
+  border: 2px solid #ffd76a;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.5);
+  text-shadow: 0 1px 3px #000;
+  pointer-events: none;
+  animation: shopHintPulse 1.8s ease-in-out infinite;
+}
+#shop-hint.hidden {
+  display: none;
+}
+#shop-hint b {
+  color: #ffd76a;
+}
+@keyframes shopHintPulse {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 1; transform: translateX(-50%) scale(1.03); }
+}
+
+/* survival 3-slot hotbar (bottom-centre): slots 1/2 weapons, slot 3 blocks */
+.mp-hotbar {
+  position: fixed;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: flex;
+  gap: 6px;
+}
+.mp-hotbar.hidden {
+  display: none;
+}
+.mp-hb-slot {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  pointer-events: auto;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.mp-hb-slot.active {
+  border-color: #ffd76a;
+  background: rgba(70, 60, 24, 0.55);
+  box-shadow: 0 0 10px rgba(255, 215, 106, 0.5);
+}
+.mp-hb-slot.empty {
+  opacity: 0.45;
+}
+.mp-hb-icon {
+  font-size: 26px;
+  text-shadow: 0 1px 2px #000;
+}
+.mp-hb-num {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  font-size: 10px;
+  color: #cdd8e6;
+}
+.mp-hb-sub {
+  position: absolute;
+  bottom: 2px;
+  right: 4px;
+  font-size: 11px;
+  font-weight: bold;
+  color: #fff;
+  text-shadow: 0 1px 2px #000;
+}
+.mp-hb-slot.maxed .mp-hb-sub {
+  color: #ffd86a;
+}
+
+/* pickup toasts (bottom-right, stack upward, lift above the question prompt) */
+#mp-toasts {
+  position: fixed;
+  right: 12px;
+  bottom: 16px;
+  z-index: 44;
+  display: flex;
+  flex-direction: column-reverse; /* newest at the bottom, older above */
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+  transition: bottom 0.18s ease;
+}
+#mp-toasts.lifted {
+  bottom: 270px; /* clear the question accept-prompt / answer panel */
+}
+#mp-toasts.hidden {
+  display: none;
+}
+.mp-toast {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: bold;
+  color: #eafbe0;
+  background: rgba(28, 44, 26, 0.9);
+  border: 1px solid rgba(150, 220, 130, 0.5);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 1px 2px #000;
+  white-space: nowrap;
+  opacity: 1;
+  transform: translateX(0);
+  transition: opacity 0.4s ease, transform 0.4s ease;
+}
+.mp-toast.out {
+  opacity: 0;
+  transform: translateX(20px);
 }

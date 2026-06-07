@@ -130,6 +130,11 @@ export class NetClient {
     this.remotes.flashHit(id);
   }
 
+  /** Flash a zombie red (it was hit); returns its head world position for a damage number. */
+  flashZombie(id: number): { x: number; y: number; z: number } | null {
+    return this.zombiesView.flashHit(id);
+  }
+
   update(dt: number): void {
     const now = performance.now();
     this.moveAccum += dt * 1000;

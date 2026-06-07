@@ -15,6 +15,7 @@ export class Input {
   private captureText = false;
   private dx = 0;
   private dy = 0;
+  private lockRetry = 0; // pending re-lock retry timer (browser blocks re-lock ~1.25s after Esc)
 
   onPointerDown: ((button: number) => void) | null = null;
   onWheel: ((dir: number) => void) | null = null;
@@ -46,7 +47,24 @@ export class Input {
 
   requestLock(): void {
     if (this.touch) return; // touch devices don't use pointer lock — on-screen controls instead
-    this.element.requestPointerLock();
+    this.tryLock();
+    // After Esc the browser blocks re-lock for ~1.25s; a quick "Resume" click then fails
+    // silently. The click's transient activation lasts ~5s, so retry once past the cooldown.
+    if (this.lockRetry) clearTimeout(this.lockRetry);
+    this.lockRetry = window.setTimeout(() => {
+      if (!this.touch && !this.locked && document.hasFocus()) this.tryLock();
+    }, 1300);
+  }
+
+  private tryLock(): void {
+    try {
+      // requestPointerLock returns a Promise in modern browsers — swallow its rejection
+      // (e.g. the unlock cooldown) so it doesn't surface as an unhandled rejection.
+      const p = this.element.requestPointerLock() as unknown as Promise<void> | undefined;
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      /* older browsers throw synchronously; the retry below covers it */
+    }
   }
 
   /** Inject look movement (used by touch drag); consumed alongside mouse delta. */

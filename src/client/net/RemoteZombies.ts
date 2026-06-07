@@ -20,7 +20,13 @@ interface Z {
   buf: Sample[];
   lastX: number;
   lastZ: number;
+  mats: (THREE.Material & { color: THREE.Color })[]; // body materials (for the hurt flash)
+  baseCols: THREE.Color[]; // their normal colours, to ease back to
+  flash: number; // remaining hurt-flash time (s)
 }
+
+const FLASH_SEC = 0.25;
+const HURT_RED = new THREE.Color(1, 0.18, 0.18);
 
 function box(w: number, h: number, d: number, color: number): THREE.Mesh {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
@@ -78,7 +84,18 @@ export class RemoteZombies {
       if (!z) {
         const { group, legs } = buildZombie();
         this.scene.add(group);
-        z = { group, legs, buf: [], lastX: zs.pos[0], lastZ: zs.pos[2] };
+        const mats: (THREE.Material & { color: THREE.Color })[] = [];
+        const baseCols: THREE.Color[] = [];
+        group.traverse((o) => {
+          if (o instanceof THREE.Mesh) {
+            const m = o.material as THREE.Material & { color?: THREE.Color };
+            if (m.color instanceof THREE.Color) {
+              mats.push(m as THREE.Material & { color: THREE.Color });
+              baseCols.push(m.color.clone());
+            }
+          }
+        });
+        z = { group, legs, buf: [], lastX: zs.pos[0], lastZ: zs.pos[2], mats, baseCols, flash: 0 };
         this.map.set(zs.id, z);
       }
       z.buf.push({ t: nowMs, x: zs.pos[0], y: zs.pos[1], z: zs.pos[2], yaw: zs.yaw });
@@ -100,7 +117,21 @@ export class RemoteZombies {
       const a = Math.sin(performance.now() * 0.012) * Math.min(0.7, speed * 0.18);
       if (z.legs[0]) z.legs[0].rotation.x = a;
       if (z.legs[1]) z.legs[1].rotation.x = -a;
+      if (z.flash > 0) {
+        z.flash = Math.max(0, z.flash - dt);
+        const k = z.flash / FLASH_SEC;
+        for (let i = 0; i < z.mats.length; i++) z.mats[i]!.color.copy(z.baseCols[i]!).lerp(HURT_RED, k);
+      }
     }
+  }
+
+  /** Flash a zombie red (it took a hit) and return its head-height world position
+   *  (for a floating damage number), or null if that zombie isn't rendered. */
+  flashHit(id: number): { x: number; y: number; z: number } | null {
+    const z = this.map.get(id);
+    if (!z) return null;
+    z.flash = FLASH_SEC;
+    return { x: z.group.position.x, y: z.group.position.y + 1.9, z: z.group.position.z };
   }
 
   /** The zombie the player is aiming at within `reach` (nearest, in front). */

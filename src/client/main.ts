@@ -48,10 +48,14 @@ import { QuestionOverlay } from './ui/mp/QuestionOverlay';
 import { GameOverScreen } from './ui/mp/GameOverScreen';
 import { HostPanel } from './ui/mp/HostPanel';
 import { ShopScreen } from './ui/mp/ShopScreen';
+import { SurvivalHotbar } from './ui/mp/SurvivalHotbar';
+import { Toasts } from './ui/mp/Toasts';
+import { DamageNumbers } from './net/DamageNumbers';
+import { buildWeaponModel } from './player/WeaponModel';
 import { NetClient, type JoinInfo, type NetUI } from './net/NetClient';
 import type { Connection } from './net/Connection';
-import type { LobbyPlayer } from '../shared/protocol';
-import { BASE_HP, BARRICADE_BLOCK, SPEED_PER_TIER, maxHpFor } from '../shared/gameRules';
+import type { LobbyPlayer, PlayerInventory } from '../shared/protocol';
+import { BASE_HP, BARRICADE_BLOCK, SPEED_PER_TIER, maxHpFor, WEAPONS, ARMOR_TIERS, POWERUPS } from '../shared/gameRules';
 import { SaveManager } from './persistence/SaveManager';
 
 const REACH = 6;
@@ -155,10 +159,17 @@ async function main(): Promise<void> {
   heldPivot.rotation.set(0.42, 0.62, 0.0);
   heldPivot.scale.setScalar(0.4);
   swingPivot.add(heldPivot);
-  let heldBlock = -1;
+  let heldKey = ''; // what the hand currently holds (block id, or weapon type) — rebuild on change
   const refreshHeld = (): void => {
     while (heldPivot.children.length) heldPivot.remove(heldPivot.children[0]!);
-    const m = buildHeldItem(atlas, player.selected);
+    let m: THREE.Object3D | null = null;
+    if (net && net.role !== 'host') {
+      // survival: hold the selected weapon's model (slots 0/1), or the barricade block (slot 2)
+      const w = survivalSlot <= 1 ? net.inv.weapons[survivalSlot] : undefined;
+      m = w ? buildWeaponModel(w.type) : buildHeldItem(atlas, BARRICADE_BLOCK);
+    } else {
+      m = buildHeldItem(atlas, player.selected);
+    }
     if (m) heldPivot.add(m);
   };
   engine.setViewmodel(handRoot);
@@ -458,11 +469,30 @@ async function main(): Promise<void> {
   let lastSpaceTap = -1; // for the host's double-tap-space fly toggle
   let qHideTimer: number | null = null; // pending question-result auto-hide
   let camShake = 0; // decaying camera-shake magnitude (blocks) when the local player is hit
+  let survivalSlot = 0; // selected 3-slot hotbar index (0/1 weapons, 2 blocks)
+  let prevInv: PlayerInventory | null = null; // last inventory, for pickup-toast diffs
   const baseHpBar = new BaseHPBar(app); // co-op base + player HP HUD
   const waveBanner = new WaveBanner(app); // co-op phase/wave status
-  const inventoryHud = new InventoryHUD(app); // co-op survival items
-  const questionOverlay = new QuestionOverlay(app); // co-op between-wave quiz
+  const inventoryHud = new InventoryHUD(app); // co-op quick-use strip (coins/potion/repair/armor/powerups)
+  const survivalHotbar = new SurvivalHotbar(app); // co-op 3-slot hotbar (2 weapons + blocks)
+  const toasts = new Toasts(app); // co-op pickup notifications (bottom-right)
+  const damageNumbers = new DamageNumbers(engine.scene); // floating combat damage numbers
+  const questionOverlay = new QuestionOverlay(app); // co-op quiz (offer + answer)
   const gameOverScreen = new GameOverScreen(app); // co-op victory/defeat
+  // prep-phase hint banner: "Press M to open the Shop"
+  const shopHint = document.createElement('div');
+  shopHint.id = 'shop-hint';
+  shopHint.className = 'hidden';
+  shopHint.innerHTML = '🛒 Press <b>M</b> to open the Shop';
+  app.appendChild(shopHint);
+
+  // selecting a weapon slot equips that weapon on the server; slot 2 is block-placement mode
+  survivalHotbar.onSelect = (slot) => {
+    survivalSlot = slot;
+    if (net && net.role !== 'host' && slot <= 1 && net.inv.weapons[slot]) {
+      net.sendShop({ kind: 'setActiveWeapon', slot });
+    }
+  };
 
   // small co-op status overlays (role chip, paused banner, ghost banner)
   const roleChip = document.createElement('div');
@@ -550,6 +580,13 @@ async function main(): Promise<void> {
     else if (coopModal === 'none') openShop();
   };
 
+  // hotbar slot selection (host/single-player = creative hotbar; survival's 3-slot
+  // hotbar is wired in section H via this same entry point).
+  const selectSlot = (i: number): void => {
+    if (net && net.role !== 'host') survivalHotbar.select(i);
+    else hotbar.setIndex(i);
+  };
+
   // Enter the co-op arena once the host starts (handed a live connection by MultiplayerFlow).
   const startMultiplayer = (conn: Connection, players: LobbyPlayer[], joinInfo: JoinInfo | null): void => {
     if (net) net.dispose(); // defensive: never stack two live NetClients
@@ -574,6 +611,16 @@ async function main(): Promise<void> {
         case 'baseHit':
           showBaseAlert();
           break;
+        case 'hit':
+        case 'kill': {
+          // a player's swing landed on a zombie → red flash + a floating damage number
+          const zd = (data ?? {}) as { id?: number; dmg?: number };
+          if (net && typeof zd.id === 'number') {
+            const pos = net.flashZombie(zd.id);
+            if (pos && typeof zd.dmg === 'number') damageNumbers.spawn(zd.dmg, pos.x, pos.y, pos.z, kind === 'kill');
+          }
+          break;
+        }
         case 'blockBreak': {
           // a zombie smashed a player-placed block — break FX + sound at that cell
           const bd = (data ?? {}) as { x?: number; y?: number; z?: number };
@@ -627,8 +674,11 @@ async function main(): Promise<void> {
     const ui: NetUI = {
       onInventory: (inv, coins) => {
         inventoryHud.setInventory(inv, coins);
+        survivalHotbar.setInventory(inv);
         shopScreen.update(inv, coins);
-        if (controller) controller.speedMultiplier = 1 + inv.speedTier * SPEED_PER_TIER; // Swift Boots
+        controller.speedMultiplier = 1 + inv.speedTier * SPEED_PER_TIER; // Swift Boots
+        if (prevInv) for (const t of inventoryGains(prevInv, inv)) toasts.push(t); // pickup notifications
+        prevInv = { ...inv, weapons: inv.weapons.map((w) => ({ ...w })) };
       },
       onQuestionOffer: (o, isTarget) => {
         // accept prompt precedes the real question. Target presses F / taps; others wait.
@@ -649,8 +699,6 @@ async function main(): Promise<void> {
         );
       },
       onQuestion: (q, isTarget) => {
-        // the target answers with number keys and stays pointer-locked (robust: no
-        // re-lock dance). Click handler is kept as a fallback when not locked.
         if (qHideTimer) {
           clearTimeout(qHideTimer); // a prior result's auto-hide must not dismiss this new question
           qHideTimer = null;
@@ -658,13 +706,22 @@ async function main(): Promise<void> {
         offerActive = false;
         questionActive = true;
         questionIsTarget = isTarget;
+        // the target answers by CLICKING — release the cursor (B2). 1–4 still work as a
+        // bonus shortcut (handled before the lock gate). Re-lock right after answering.
+        if (isTarget && !input.touch) document.exitPointerLock();
         questionOverlay.showQuestion(
           { id: q.id, text: q.text, choices: q.choices, answerTime: q.answerTime, targetName: q.targetName, bonus: q.bonus },
           isTarget,
-          (choice) => net?.sendAnswer(q.id, choice),
+          (choice) => {
+            net?.sendAnswer(q.id, choice);
+            if (screen === 'playing' && coopModal === 'none') input.requestLock(); // the answer click/key is a gesture
+          },
         );
       },
       onQuestionResult: (r) => {
+        // re-lock for the answerer if they let it time out without answering (no gesture
+        // came; the click-to-relock fallback also covers it)
+        if (questionIsTarget && screen === 'playing' && coopModal === 'none' && !input.touch) input.requestLock();
         questionActive = false;
         offerActive = false;
         questionOverlay.showResult({
@@ -725,14 +782,20 @@ async function main(): Promise<void> {
     offerIsTarget = false;
     coopGhost = false;
     skipVoted = false;
+    survivalSlot = 0;
+    prevInv = null;
     shopScreen.setVisible(false);
     controller.speedMultiplier = 1;
     player.flying = false;
     player.noclip = false;
     baseHpBar.setVisible(true);
     waveBanner.setVisible(true);
-    // host = creative observer/builder (hotbar + fly); player = survival (item strip)
+    // host = creative observer/builder (creative hotbar + fly); survival = 3-slot hotbar +
+    // quick-use strip + pickup toasts.
     inventoryHud.setVisible(!isHost);
+    survivalHotbar.setVisible(!isHost);
+    survivalHotbar.select(0);
+    toasts.setVisible(!isHost);
     hotbar.setVisible(isHost);
     if (!isHost) player.selected = BARRICADE_BLOCK; // the hand holds what you place
     roleChip.classList.remove('hidden');
@@ -845,6 +908,7 @@ async function main(): Promise<void> {
         audio.place();
         return;
       }
+      if (survivalSlot !== 2) return; // placing only in block mode (hotbar slot 3)
       if (net.inv.barricades <= 0) return; // survival: out of barricade blocks
       if (playerIntersects(x, y, z)) return; // barricade block is solid
       net.sendPlace(x, y, z, BARRICADE_BLOCK); // server validates inventory + echoes blockSet
@@ -876,13 +940,24 @@ async function main(): Promise<void> {
   input.onPointerDown = (button) => {
     if (chat.isOpen) return; // typing — don't break/place
     if (net?.paused) return; // game paused by the host
-    if (questionActive && questionIsTarget) return; // answering a quiz — ignore world clicks
+    if (questionActive && questionIsTarget) return; // answering a quiz — clicks go to the answer buttons
+    // click-to-(re)lock: a click while playing with no panel re-acquires the pointer
+    // (covers any path that left us unlocked); this click only locks, it doesn't act.
+    if (screen === 'playing' && !input.touch && !input.locked && panel === 'none' && coopModal === 'none') {
+      input.requestLock();
+      return;
+    }
     if (button === 0) tryBreak();
     else if (button === 2) tryPlace();
     if (button === 0 || button === 2) triggerSwing();
   };
 
-  input.onWheel = (d) => hotbar.cycle(d);
+  input.onWheel = (d) => {
+    // survival: the wheel cycles the 3 hotbar slots (their hand is a weapon/block, not a
+    // block palette). Host / single-player keep the creative hotbar scroll.
+    if (net && net.role !== 'host') survivalHotbar.cycle(d);
+    else hotbar.cycle(d);
+  };
 
   input.onKeyDown = (code) => {
     if (code === 'Escape') {
@@ -894,6 +969,19 @@ async function main(): Promise<void> {
       else if (panel === 'pause') resumeGame();
       return;
     }
+    // ── question opt-in / answering (works whether or not the pointer is locked: the
+    //    answer stage releases the cursor for clicking; 1–4 stay as a bonus shortcut) ──
+    if (offerActive && offerIsTarget && code === 'KeyF') {
+      net?.sendAcceptQuestion(offerQid);
+      return;
+    }
+    if (questionActive && questionIsTarget) {
+      const idx = choiceFromKey(code);
+      if (idx >= 0) {
+        questionOverlay.submit(idx);
+        return;
+      }
+    }
     if (code === 'KeyE') {
       toggleInventory();
       return;
@@ -904,32 +992,20 @@ async function main(): Promise<void> {
       else if (coopModal === 'none') openHostPanel();
       return;
     }
-    // shop toggle (survival co-op). Handled before the lock gate so B can close it
-    // while the cursor is released, like the host panel.
-    if (code === 'KeyB' && net && net.role !== 'host' && screen === 'playing') {
+    // shop toggle (survival co-op, key M). Before the lock gate so it can close while the
+    // cursor is released, like the host panel.
+    if (code === 'KeyM' && net && net.role !== 'host' && screen === 'playing') {
       toggleShop();
       return;
     }
     if (screen !== 'playing' || !input.locked) return;
 
-    // called-on player answers the quiz with number keys (1–4) or A–D
-    if (questionActive && questionIsTarget) {
-      const idx = choiceFromKey(code);
-      if (idx >= 0) {
-        questionOverlay.submit(idx);
-        return;
-      }
-    }
-
     if (code.startsWith('Digit')) {
       const n = Number(code.slice(5));
-      if (n >= 1 && n <= 9) hotbar.setIndex(n - 1);
+      if (n >= 1 && n <= 9) selectSlot(n - 1);
     } else if (code === 'KeyF') {
-      if (net && net.role !== 'host') {
-        // survival players don't fly — F accepts an offered question instead
-        if (offerActive && offerIsTarget) net.sendAcceptQuestion(offerQid);
-        return;
-      }
+      // host flies; survival F is the question-accept handled above (no fly)
+      if (net && net.role !== 'host') return;
       player.flying = !player.flying;
       player.velocity.set(0, 0, 0);
     } else if (code === 'Space') {
@@ -952,15 +1028,9 @@ async function main(): Promise<void> {
         skipVoted = !skipVoted;
         net.sendVoteSkip(skipVoted);
       }
-    } else if (code === 'KeyX') {
-      // survival players cycle their equipped weapon (slot 0 ↔ 1)
-      if (net && net.role !== 'host' && net.inv.weapons.length > 1) {
-        net.sendShop({ kind: 'setActiveWeapon', slot: (net.inv.activeWeapon + 1) % net.inv.weapons.length });
-      }
     } else if (code === 'KeyB') {
-      // single-player + host (creative): cycle first → third-back → third-front.
-      // (survival players' B is intercepted above to open the shop.)
-      if (!net || net.role === 'host') viewMode = (viewMode + 1) % 3;
+      // cycle view: first → third-back → third-front (shop is on M now, so B is free)
+      viewMode = (viewMode + 1) % 3;
     } else if (code === 'F3') {
       hud.toggle();
     } else if (code === 'KeyT' || code === 'Enter') {
@@ -1070,6 +1140,21 @@ async function main(): Promise<void> {
         touchControls.setReadyLabel(`✅${net.skipVotes}/${net.skipNeeded}`);
       }
       questionOverlay.tick(); // self-counts (works during the wave, where phaseTimer is -1)
+      // a question only lives during a wave; if the wave ended mid-question, tidy it up
+      if (net.phase !== 'wave' && (offerActive || questionActive)) {
+        offerActive = false;
+        questionActive = false;
+        questionOverlay.hide();
+        if (qHideTimer) {
+          clearTimeout(qHideTimer);
+          qHideTimer = null;
+        }
+        if (screen === 'playing' && coopModal === 'none' && !input.touch) input.requestLock();
+      }
+      damageNumbers.update(dt); // float + fade combat numbers
+      toasts.setLifted(offerActive || questionActive); // keep pickup toasts clear of the question prompt
+      // prep-phase shop hint (survival only)
+      shopHint.classList.toggle('hidden', !(net.role !== 'host' && net.phase === 'build' && coopModal === 'none'));
       // death ⇄ respawn: become / stop being a free-flying ghost
       if (net.ghost !== coopGhost) {
         coopGhost = net.ghost;
@@ -1095,8 +1180,14 @@ async function main(): Promise<void> {
 
     // first-person hand: only in first-person view; idle sway, walk-bob, punch swing
     handRoot.visible = screen === 'playing' && viewMode === 0;
-    if (player.selected !== heldBlock) {
-      heldBlock = player.selected;
+    const key =
+      net && net.role !== 'host'
+        ? survivalSlot <= 1 && net.inv.weapons[survivalSlot]
+          ? `w${net.inv.weapons[survivalSlot]!.type}`
+          : 'block'
+        : `b${player.selected}`;
+    if (key !== heldKey) {
+      heldKey = key;
       refreshHeld();
     }
     // one bob: amplitude eases toward a speed-scaled target (0 = perfectly still
@@ -1174,6 +1265,24 @@ function choiceFromKey(code: string): number {
   if (code === 'Digit3' || code === 'Numpad3') return 2;
   if (code === 'Digit4' || code === 'Numpad4') return 3;
   return -1;
+}
+
+/** Positive inventory deltas as pickup-toast lines (items only — coins live in the HUD). */
+function inventoryGains(prev: PlayerInventory, next: PlayerInventory): string[] {
+  const out: string[] = [];
+  if (next.potions > prev.potions) out.push(`+${next.potions - prev.potions} 🧪 Potion`);
+  if (next.repairKits > prev.repairKits) out.push(`+${next.repairKits - prev.repairKits} 🧰 Repair Kit`);
+  if (next.barricades > prev.barricades) out.push(`+${next.barricades - prev.barricades} 🧱 Blocks`);
+  if (next.armorTier > prev.armorTier) out.push(`🛡️ ${ARMOR_TIERS[next.armorTier]?.name ?? 'Armor'}`);
+  if (next.speedTier > prev.speedTier) out.push(`${POWERUPS.speed.icon} ${POWERUPS.speed.name}`);
+  if (next.maxHpTier > prev.maxHpTier) out.push(`${POWERUPS.maxhp.icon} ${POWERUPS.maxhp.name}`);
+  if (next.magnet && !prev.magnet) out.push(`${POWERUPS.magnet.icon} ${POWERUPS.magnet.name}`);
+  for (const w of next.weapons) {
+    const before = prev.weapons.find((p) => p.type === w.type);
+    if (!before) out.push(`${WEAPONS[w.type].icon} ${WEAPONS[w.type].name}`);
+    else if (w.level > before.level) out.push(`${WEAPONS[w.type].icon} ${WEAPONS[w.type].name} L${w.level}`);
+  }
+  return out;
 }
 
 /** Spiral out from origin to find a column above sea level to spawn on. */

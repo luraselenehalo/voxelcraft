@@ -3,7 +3,7 @@
 // is authoritative; this just reflects the latest `inventory` message.
 
 import type { PlayerInventory } from '../../../shared/protocol';
-import { WEAPONS, weaponMaxLevel, ARMOR_TIERS, POWERUPS } from '../../../shared/gameRules';
+import { ARMOR_TIERS, POWERUPS } from '../../../shared/gameRules';
 
 interface Pill {
   el: HTMLDivElement;
@@ -11,13 +11,13 @@ interface Pill {
   count: HTMLSpanElement;
 }
 
+// Quick-use / status strip for survival (coins + consumables + armor + power-ups).
+// Weapons and barricade blocks live in the 3-slot hotbar (SurvivalHotbar), not here.
 export class InventoryHUD {
   private readonly root: HTMLDivElement;
   private readonly coin: Pill;
-  private readonly weapon: Pill;
   private readonly potion: Pill;
   private readonly repair: Pill;
-  private readonly barricade: Pill;
   private readonly armor: Pill;
   private readonly powerups: Pill;
 
@@ -25,10 +25,8 @@ export class InventoryHUD {
     this.root = document.createElement('div');
     this.root.className = 'mp-invhud hidden';
     this.coin = this.makePill('🪙', '');
-    this.weapon = this.makePill('🗡️', 'X'); // X switches weapon slots
     this.potion = this.makePill('🧪', 'Q');
     this.repair = this.makePill('🧰', 'R');
-    this.barricade = this.makePill('🧱', 'RMB');
     this.armor = this.makePill('🛡️', '');
     this.powerups = this.makePill('✨', '');
     parent.appendChild(this.root);
@@ -56,24 +54,8 @@ export class InventoryHUD {
   setInventory(inv: PlayerInventory, coins: number): void {
     this.coin.count.textContent = `${coins}`;
 
-    const w = inv.weapons[inv.activeWeapon] ?? inv.weapons[0];
-    if (w) {
-      const def = WEAPONS[w.type];
-      this.weapon.icon.textContent = def.icon;
-      this.weapon.count.textContent = `Lv${w.level}`;
-      this.weapon.el.classList.toggle('maxed', w.level >= weaponMaxLevel(w.type));
-      this.weapon.el.classList.remove('empty');
-      // show that a 2nd weapon is owned (the X-switch hint is always present)
-      this.weapon.el.title = inv.weapons.map((x) => `${WEAPONS[x.type].name} Lv${x.level}`).join('  •  ');
-    } else {
-      this.weapon.icon.textContent = '✊';
-      this.weapon.count.textContent = '';
-      this.weapon.el.classList.add('empty');
-    }
-
     this.setCount(this.potion, inv.potions);
     this.setCount(this.repair, inv.repairKits);
-    this.setCount(this.barricade, inv.barricades);
 
     // armor pill only shows once you own some
     this.armor.el.classList.toggle('hidden', inv.armorTier <= 0);

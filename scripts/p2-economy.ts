@@ -240,20 +240,16 @@ async function reachPrepWithCoins(host: Client, player: Client, myId: string, ta
     const s = (await player.waitFor((m) => m.t === 'snapshot', 6000, 'autoplay snap')) as Snap;
     const me = s.players.find((p) => p.id === myId);
     if (!me) continue;
+
+    // mid-wave questions can fire any time now — accept then answer ours so they don't dangle
+    const offer = player.drain((m) => m.t === 'questionOffer' && (m as Extract<ServerMessage, { t: 'questionOffer' }>).targetPlayerId === myId);
+    if (offer) player.send({ t: 'acceptQuestion', qid: (offer as Extract<ServerMessage, { t: 'questionOffer' }>).qid });
+    const q = player.drain((m) => m.t === 'question' && (m as Extract<ServerMessage, { t: 'question' }>).targetPlayerId === myId);
+    if (q) player.send({ t: 'answer', questionId: (q as Extract<ServerMessage, { t: 'question' }>).id, choice: 0 });
+
     if (s.phase === 'build') {
       if (me.coins >= target) return me.coins;
       host.send({ t: 'host:skip' }); // start the wave
-      continue;
-    }
-    if (s.phase === 'question') {
-      // opt-in: accept the offer (if it's ours), then answer once the question opens
-      const offer = player.drain((m) => m.t === 'questionOffer' && (m as Extract<ServerMessage, { t: 'questionOffer' }>).targetPlayerId === myId);
-      if (offer) {
-        player.send({ t: 'acceptQuestion', qid: (offer as Extract<ServerMessage, { t: 'questionOffer' }>).qid });
-        continue;
-      }
-      const q = player.drain((m) => m.t === 'question' && (m as Extract<ServerMessage, { t: 'question' }>).targetPlayerId === myId);
-      if (q) player.send({ t: 'answer', questionId: (q as Extract<ServerMessage, { t: 'question' }>).id, choice: 0 });
       continue;
     }
     // wave

@@ -91,7 +91,7 @@ async function main(): Promise<void> {
   await A.waitFor((m) => m.t === 'snapshot' && m.phase === 'build', 4000, 'prep');
   host.send({ t: 'host:skip' }); // build → wave
   await A.waitFor((m) => m.t === 'snapshot' && m.phase === 'wave', 4000, 'wave');
-  host.send({ t: 'host:skip' }); // wave → question (offer cascade begins)
+  host.send({ t: 'host:question' }); // force a mid-wave team question (offer cascade begins)
 
   const targets: string[] = [];
   for (let i = 0; i < 3; i++) {

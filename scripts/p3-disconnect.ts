@@ -89,7 +89,7 @@ async function main(): Promise<void> {
   await host.waitFor((m) => m.t === 'snapshot' && m.phase === 'build', 4000, 'prep');
   host.send({ t: 'host:skip' }); // build → wave
   await host.waitFor((m) => m.t === 'snapshot' && m.phase === 'wave', 4000, 'wave');
-  host.send({ t: 'host:skip' }); // wave → question
+  host.send({ t: 'host:question' }); // force a mid-wave team question
 
   const o1 = (await host.waitFor((m) => m.t === 'questionOffer', 6000, 'first offer')) as Offer;
   const firstTarget = o1.targetPlayerId;

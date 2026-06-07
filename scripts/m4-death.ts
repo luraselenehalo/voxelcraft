@@ -90,9 +90,12 @@ async function main(): Promise<void> {
   // stand on a zombie until it kills us. Require seeing the player ALIVE first, so a
   // stale buffered "dead" snapshot (from a previous death) can't false-positive — this
   // guarantees a REAL death transition (and an accurate death count for the CSV).
+  // Glue onto the NEAREST zombie each tick (server runs with VOXEL_TEST_ALWAYS_CHASE so
+  // whatever we sit on commits to us and melees us to death). Staying glued keeps us in
+  // its chase range, so it never reverts to the base.
   const killSelf = async (): Promise<boolean> => {
     let sawAlive = false;
-    const deadline = Date.now() + 28000;
+    const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
       const snap = (await player.waitFor((m) => m.t === 'snapshot', 6000, 'snapshot while dying')) as Snap;
       const me = snap.players.find((p) => p.id === myId);
@@ -100,8 +103,13 @@ async function main(): Promise<void> {
       if (!me.dead) sawAlive = true;
       else if (sawAlive) return true; // died for real, after being observed alive
       if (snap.zombies.length > 0) {
-        const z = snap.zombies[0]!;
-        player.send({ t: 'move', pos: z.pos, yaw: 0, pitch: 0, anim: '' }); // hug the zombie so it melees us
+        let zn = snap.zombies[0]!;
+        let best = Infinity;
+        for (const z of snap.zombies) {
+          const d = (z.pos[0] - me.pos[0]) ** 2 + (z.pos[2] - me.pos[2]) ** 2;
+          if (d < best) ((best = d), (zn = z));
+        }
+        player.send({ t: 'move', pos: zn.pos, yaw: 0, pitch: 0, anim: '' }); // hug the nearest; it melees us
       }
     }
     return false;

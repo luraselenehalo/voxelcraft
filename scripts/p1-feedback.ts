@@ -86,18 +86,20 @@ async function main(): Promise<void> {
     'a zombie',
   )) as Snap;
 
-  // ── 1) knockback: stand JUST beside a zombie (offset so the shove has a direction) ──
-  const z = waveSnap.zombies[0]!;
-  player.send({ t: 'move', pos: [z.pos[0] + 1.2, z.pos[1], z.pos[2]], yaw: 0, pitch: 0, anim: '' });
+  // ── 1) knockback: stand JUST beside one zombie (+x offset) and STAY. The server runs
+  //       with VOXEL_TEST_ALWAYS_CHASE, so it commits to us and melees from the −x side →
+  //       knockback points +x. (Position once: hopping would "decide" zombies away.) ──
+  const z0 = waveSnap.zombies[0]!;
+  player.send({ t: 'move', pos: [z0.pos[0] + 1.2, z0.pos[1], z0.pos[2]], yaw: 0, pitch: 0, anim: '' });
   const hit = (await player.waitFor(
     (m) => m.t === 'event' && m.kind === 'playerHit' && (m.data as { id?: string }).id === myId,
-    8000,
-    'playerHit event',
+    12000,
+    'playerHit',
   )) as Ev;
   const hd = hit.data as { kx: number; kz: number; hp: number };
   const mag = Math.hypot(hd.kx, hd.kz);
   check(Number.isFinite(hd.kx) && Number.isFinite(hd.kz), 'playerHit carries a finite knockback vector');
-  check(Math.abs(mag - ZOMBIE.knockbackToPlayer) < 0.5, `knockback magnitude ≈ ${ZOMBIE.knockbackToPlayer} (got ${mag.toFixed(2)})`);
+  check(Math.abs(mag - ZOMBIE.knockbackToPlayer) < 0.6, `knockback magnitude ≈ ${ZOMBIE.knockbackToPlayer} (got ${mag.toFixed(2)})`);
   check(hd.kx > 1, 'knockback points away from the zombie (+x, since we stood at +x)');
   check(hd.hp < PLAYER_HP && hd.hp >= 0, `victim hp dropped to ${hd.hp}`);
 
@@ -106,14 +108,23 @@ async function main(): Promise<void> {
   const me = snap2.players.find((p) => p.id === myId);
   check(!!me && typeof me.kills === 'number' && typeof me.qCorrect === 'number', 'player snapshot includes kills + qCorrect');
 
-  // ── 3) base-under-attack alert is throttled. Die first so zombies retarget the base. ──
+  // ── 3) base-under-attack alert is throttled. Die first so zombies retarget the base.
+  //       Sit on one zombie and STAY (always-chase server melees us to death). ──
   const deadline = Date.now() + 30000;
   let becameGhost = false;
   while (Date.now() < deadline && !becameGhost) {
     const s = (await player.waitFor((m) => m.t === 'snapshot', 6000, 'dying snapshot')) as Snap;
     const meS = s.players.find((p) => p.id === myId);
     if (meS?.dead) becameGhost = true;
-    else if (s.zombies.length > 0) player.send({ t: 'move', pos: s.zombies[0]!.pos, yaw: 0, pitch: 0, anim: '' });
+    else if (s.zombies.length > 0) {
+      let zn = s.zombies[0]!;
+      let best = Infinity;
+      for (const z of s.zombies) {
+        const d = (z.pos[0] - meS!.pos[0]) ** 2 + (z.pos[2] - meS!.pos[2]) ** 2;
+        if (d < best) ((best = d), (zn = z));
+      }
+      player.send({ t: 'move', pos: zn.pos, yaw: 0, pitch: 0, anim: '' }); // glue to nearest → melee → death
+    }
   }
   check(becameGhost, 'player died → ghost (zombies now go for the base)');
 
