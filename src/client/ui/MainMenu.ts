@@ -1,6 +1,11 @@
 import type { AtlasResult } from '../mesh/TextureAtlas';
 import { Tile } from '../blocks/registry';
 
+// Build stamp injected by Vite `define` (see vite.config.ts) — replaced with string
+// literals at build time. Declared here (the only consumer) so there's no separate file.
+declare const __BUILD_VERSION__: string;
+declare const __BUILD_TIME__: string;
+
 export interface MainMenuCallbacks {
   onPlay: () => void;
   onMultiplayer: () => void;
@@ -60,7 +65,14 @@ export class MainMenu {
     footer.className = 'menu-footer';
     footer.textContent = 'WASD move · Mouse look · F fly · E inventory · Esc menu';
 
-    this.root.append(title, sub, menu, footer);
+    // build stamp (bottom-right): which build is actually running — injected by vite.config.ts.
+    // If this isn't the build you just made, you're on a stale copy (hard-refresh / rebuild the host).
+    const build = document.createElement('div');
+    build.className = 'menu-build';
+    build.textContent = `build ${__BUILD_VERSION__}`;
+    build.title = `Built ${__BUILD_TIME__}`;
+
+    this.root.append(title, sub, menu, footer, build);
     parent.appendChild(this.root);
   }
 

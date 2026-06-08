@@ -36,6 +36,22 @@ function findClientDir(): string {
 }
 const DIST = findClientDir();
 
+/**
+ * Build stamp of the client we are ACTUALLY serving — read from build-info.json in DIST
+ * (emitted by vite, and copied into the packaged host's public/ by build-host.mjs). Read
+ * at runtime rather than imported, so a fresh checkout / missing build can't crash startup,
+ * and the logged stamp can never disagree with what clients load from this same folder.
+ */
+function readBuildVersion(): string {
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(DIST, 'build-info.json'), 'utf8')) as { version?: string };
+    return info.version ?? 'unknown';
+  } catch {
+    return 'unknown (no build-info.json — run `npm run build`)';
+  }
+}
+const BUILD_VERSION = readBuildVersion();
+
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -49,8 +65,30 @@ const MIME: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 
-function send(res: http.ServerResponse, status: number, body: string | Buffer, type: string): void {
-  res.writeHead(status, { 'Content-Type': type });
+// Vite emits content-hashed asset filenames (/assets/*-<hash>.js|css) → safe to cache
+// forever. index.html (and everything else) must revalidate so a refresh always picks up
+// a new build — without this the browser's heuristic cache can pin the OLD index.html,
+// which then points at asset hashes that no longer exist.
+const CACHE_IMMUTABLE = 'public, max-age=31536000, immutable';
+const CACHE_REVALIDATE = 'no-cache';
+const ASSETS_DIR = path.join(DIST, 'assets') + path.sep;
+// Key the cache class off the RESOLVED file location under DIST, not the raw URL: a path
+// like /assets/../index.html normalizes to index.html but its URL still startsWith('/assets/'),
+// which would otherwise hand the SPA shell a 1-year immutable header.
+function cacheControlForFile(filePath: string): string {
+  return filePath.startsWith(ASSETS_DIR) ? CACHE_IMMUTABLE : CACHE_REVALIDATE;
+}
+
+function send(
+  res: http.ServerResponse,
+  status: number,
+  body: string | Buffer,
+  type: string,
+  cacheControl?: string,
+): void {
+  const headers: Record<string, string> = { 'Content-Type': type };
+  if (cacheControl) headers['Cache-Control'] = cacheControl;
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -64,17 +102,18 @@ const server = http.createServer((req, res) => {
   }
   fs.readFile(filePath, (err, data) => {
     if (err) {
+      // SPA fallback: unknown path → index.html (must revalidate, never cache the shell)
       fs.readFile(path.join(DIST, 'index.html'), (e2, idx) => {
         if (e2) {
           send(res, 404, 'Client not built yet — run `npm run build`.', 'text/plain; charset=utf-8');
           return;
         }
-        send(res, 200, idx, MIME['.html']!);
+        send(res, 200, idx, MIME['.html']!, CACHE_REVALIDATE);
       });
       return;
     }
     const ext = path.extname(filePath).toLowerCase();
-    send(res, 200, data, MIME[ext] ?? 'application/octet-stream');
+    send(res, 200, data, MIME[ext] ?? 'application/octet-stream', cacheControlForFile(filePath));
   });
 });
 
@@ -189,6 +228,7 @@ server.listen(PORT, () => {
   console.log('  └────────────────────────────────────────────────────┘');
   console.log('');
   console.log(`  Serving the game from: ${DIST}`);
+  console.log(`  Build: ${BUILD_VERSION}   (clients should show this same stamp on the menu)`);
   if (AUTO_OPEN) {
     console.log('  Opening the host page in your browser…');
     openBrowser(HOST_URL);

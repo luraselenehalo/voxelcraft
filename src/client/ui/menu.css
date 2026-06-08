@@ -103,6 +103,19 @@
   color: #9fb0c0;
 }
 
+/* build stamp — small + dim in the bottom-right corner of the title screen */
+.menu-build {
+  position: fixed;
+  right: 10px;
+  bottom: 8px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #5d6b7a;
+  opacity: 0.8;
+  user-select: text;
+  pointer-events: none;
+}
+
 /* ---- panels (settings / skins) ---- */
 .panel {
   background: rgba(18, 24, 32, 0.96);
