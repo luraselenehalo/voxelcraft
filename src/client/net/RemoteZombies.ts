@@ -40,14 +40,17 @@ function buildZombie(): { group: THREE.Group; legs: THREE.Object3D[] } {
   const body = box(0.6, 0.7, 0.32, 0x4a7a3a);
   body.position.y = 1.05;
   const head = box(0.45, 0.45, 0.45, 0x6a8f4a);
-  head.position.y = 1.62;
+  head.position.y = 1.57; // head top (1.795) stays within the 1.8 collision height (was 1.62 → poked above)
   g.add(body, head);
 
+  // Arms reach forward, but tucked in/up so they stay inside the 0.8-wide collision box —
+  // a fully-horizontal reach (the old -1.4 at z=-0.18) poked straight through the barricade
+  // the zombie attacks. Pulled inward (sx, z) and raised (rotation) to minimize wall clipping.
   const armMat = 0x3f6a32;
-  for (const sx of [-0.42, 0.42]) {
+  for (const sx of [-0.36, 0.36]) {
     const arm = box(0.22, 0.6, 0.22, armMat);
-    arm.position.set(sx, 1.0, -0.18);
-    arm.rotation.x = -1.4; // reaching forward
+    arm.position.set(sx, 1.0, -0.08);
+    arm.rotation.x = -0.9;
     g.add(arm);
   }
 

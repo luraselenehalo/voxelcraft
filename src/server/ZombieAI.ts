@@ -6,7 +6,14 @@
 import { moveAABB, type AABBBody } from '../shared/physics';
 import type { ServerWorld } from './ServerWorld';
 import { ARENA, ARENA_HALF } from '../shared/arena';
-import { ZOMBIE, ZOMBIE_SIM, ZOMBIE_STUCK_SEC, ZOMBIE_BLOCK_BREAK_SEC, ZOMBIE_TARGET_CHANCE } from '../shared/gameRules';
+import {
+  ZOMBIE,
+  ZOMBIE_SIM,
+  ZOMBIE_STUCK_SEC,
+  ZOMBIE_BLOCK_BREAK_SEC,
+  ZOMBIE_TARGET_CHANCE,
+  BLOCK_CRACK_STAGES,
+} from '../shared/gameRules';
 import { isSolid } from '../shared/registry';
 import type { ZombieSnapshot } from '../shared/protocol';
 
@@ -20,11 +27,13 @@ interface Zombie extends AABBBody {
   kz: number;
   // targeting: default is the base; a player in sight triggers a one-time roll
   targetPid: string | null; // current player target (null = head for the base)
+  forcedTarget: boolean; // target was forced by a player's HIT (overrides the ignore roll; leashed to sight range)
   decided: Set<string>; // players already rolled on (never re-roll the same one)
   // anti-tower: when a zombie can't reach its player, it smashes the placed block in its way
   stuckTime: number; // seconds it has been shoving fruitlessly toward a player
   breakKey: string | null; // the placed cell it's currently chewing
   breakProgress: number; // seconds spent on the current block
+  breakStage: number; // last crack stage broadcast for breakKey (0 = none); throttles blockCrack events
 }
 
 export interface ZTarget {
@@ -104,10 +113,12 @@ export class ZombieAI {
       kx: 0,
       kz: 0,
       targetPid: null, // default: head for the base until a sight-roll says otherwise
+      forcedTarget: false,
       decided: new Set<string>(),
       stuckTime: 0,
       breakKey: null,
       breakProgress: 0,
+      breakStage: 0,
     });
   }
 
@@ -122,6 +133,7 @@ export class ZombieAI {
     onPlayerHit: (playerId: string, dmg: number, fromX: number, fromZ: number) => void,
     onBaseHit: (dmg: number) => void,
     onBreakBlock: (x: number, y: number, z: number) => void,
+    onBreakProgress?: (x: number, y: number, z: number, stage: number) => void, // crack FX (stage 1..N, 0 = clear)
   ): void {
     // trickle the wave in, capped at maxAlive concurrent
     this.spawnTimer -= dt;
@@ -137,10 +149,16 @@ export class ZombieAI {
 
     for (const z of this.zombies.values()) {
       // ── targeting: default = base; a player in sight triggers a ONE-TIME roll ──
-      // drop the current target if it's gone (died/ghost → not in `players`) or fled past chase range
+      // drop the current target if it's gone (died/ghost → not in `players`) or fled past the
+      // leash. A damage-forced target uses the (halved) SIGHT range so a hit-and-run attacker
+      // who leaves sight is dropped → back to the base; a normal chase uses the wider chaseRange.
       if (z.targetPid) {
         const cur = byId.get(z.targetPid);
-        if (!cur || (cur.x - z.position.x) ** 2 + (cur.z - z.position.z) ** 2 > chase2) z.targetPid = null;
+        const leash2 = z.forcedTarget ? sight2 : chase2;
+        if (!cur || (cur.x - z.position.x) ** 2 + (cur.z - z.position.z) ** 2 > leash2) {
+          z.targetPid = null;
+          z.forcedTarget = false;
+        }
       }
       // no target → roll on the nearest not-yet-decided player within sight (one roll)
       if (!z.targetPid) {
@@ -212,25 +230,33 @@ export class ZombieAI {
           if (b) {
             const key = `${b.x},${b.y},${b.z}`;
             if (key !== z.breakKey) {
+              this.clearBreak(z, onBreakProgress); // abandon any crack on the previous cell
               z.breakKey = key;
-              z.breakProgress = 0;
             }
             z.breakProgress += dt;
+            // gradual crack: quantise progress into 1..N stages, emit only when it advances
+            const stage = Math.min(
+              BLOCK_CRACK_STAGES,
+              1 + Math.floor((z.breakProgress / ZOMBIE_BLOCK_BREAK_SEC) * BLOCK_CRACK_STAGES),
+            );
+            if (stage !== z.breakStage) {
+              z.breakStage = stage;
+              onBreakProgress?.(b.x, b.y, b.z, stage);
+            }
             if (z.breakProgress >= ZOMBIE_BLOCK_BREAK_SEC) {
-              onBreakBlock(b.x, b.y, b.z);
+              onBreakBlock(b.x, b.y, b.z); // shatter: the blockBreak event clears the crack client-side
               z.breakKey = null;
               z.breakProgress = 0;
+              z.breakStage = 0;
               z.stuckTime = 0;
             }
           } else {
-            z.breakKey = null;
-            z.breakProgress = 0;
+            this.clearBreak(z, onBreakProgress);
           }
         }
       } else {
         z.stuckTime = 0;
-        z.breakKey = null;
-        z.breakProgress = 0;
+        this.clearBreak(z, onBreakProgress);
       }
 
       // melee: the base any time it's in range; a player only when actually reachable
@@ -241,6 +267,20 @@ export class ZombieAI {
         else onPlayerHit(tpid, ZOMBIE.damageToPlayer, z.position.x, z.position.z);
       }
     }
+  }
+
+  /** Stop chewing the current block: tell clients to drop its crack overlay (if any was
+   *  shown) and reset the per-block break state. Called when the zombie unsticks, the cell
+   *  changes, or no breakable block is in the way (NOT on a completed shatter — the
+   *  blockBreak event clears that crack client-side). */
+  private clearBreak(z: Zombie, onBreakProgress?: (x: number, y: number, z: number, stage: number) => void): void {
+    if (z.breakKey && z.breakStage > 0) {
+      const [cx, cy, cz] = z.breakKey.split(',').map(Number) as [number, number, number];
+      onBreakProgress?.(cx, cy, cz, 0); // stage 0 → remove the crack overlay
+    }
+    z.breakKey = null;
+    z.breakProgress = 0;
+    z.breakStage = 0;
   }
 
   /** The nearest player-placed solid block the zombie should smash to reach (tx,tz).
@@ -258,8 +298,20 @@ export class ZombieAI {
     return null;
   }
 
-  /** A player swung at `id` from (px,pz). Returns 'miss' | 'hit' | 'kill'. */
-  attack(id: number, px: number, pz: number, dmg: number, knockback: number, reach: number): 'miss' | 'hit' | 'kill' {
+  /** A player swung at `id` from (px,pz). Returns 'miss' | 'hit' | 'kill'.
+   *  `attackerId` (when given) makes the zombie AGGRO onto that player on a non-fatal hit,
+   *  overriding any prior "ignore" roll — even one heading for the base. The forced target
+   *  is leashed to sight range (see step), so a hit-and-run attacker is dropped on fleeing. */
+  attack(
+    id: number,
+    px: number,
+    pz: number,
+    dmg: number,
+    knockback: number,
+    reach: number,
+    attackerId?: string,
+    onBreakProgress?: (x: number, y: number, z: number, stage: number) => void, // to clear a crack if killed mid-chew
+  ): 'miss' | 'hit' | 'kill' {
     const z = this.zombies.get(id);
     if (!z) return 'miss';
     const dx = z.position.x - px;
@@ -270,8 +322,15 @@ export class ZombieAI {
     z.kx += (dx / d) * knockback;
     z.kz += (dz / d) * knockback;
     if (z.hp <= 0) {
+      this.clearBreak(z, onBreakProgress); // killed mid-chew → drop its crack overlay immediately (no TTL wait)
       this.zombies.delete(id);
       return 'kill';
+    }
+    if (attackerId) {
+      // aggro on damage: chase the attacker now, overriding any previous ignore roll on them
+      z.targetPid = attackerId;
+      z.forcedTarget = true;
+      z.decided.add(attackerId);
     }
     return 'hit';
   }

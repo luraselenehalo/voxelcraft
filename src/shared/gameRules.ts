@@ -31,7 +31,7 @@ export const BASE_ALERT_COOLDOWN_SEC = 4;
 export const ZOMBIE_SIM = {
   speed: 2.6, // blocks/sec toward the target
   hp: 20,
-  aggroRange: 44, // SIGHT range: a player this close triggers the targeting roll (once)
+  aggroRange: 22, // SIGHT range: a player this close triggers the targeting roll (once)
   chaseRange: 64, // give up chasing a player past this distance → head back to the base
   attackRange: 1.5, // melee reach vs a player
   baseAttackRange: 5, // distance from the centre at which it starts hitting the base
@@ -312,6 +312,16 @@ export const ZOMBIE_TARGET_CHANCE = 0.5;
 // terrain or the base — only blocks players placed this match.
 export const ZOMBIE_STUCK_SEC = 0.7; // time pushing fruitlessly toward a target before it turns on blocks
 export const ZOMBIE_BLOCK_BREAK_SEC = 1.6; // time to chew through one placed block (the "short delay")
+// Progressive crack stages a block passes through while being chewed (Minecraft-style).
+// The server quantises breakProgress/ZOMBIE_BLOCK_BREAK_SEC into 1..N and only emits a
+// blockCrack event when the stage advances; the client renders N crack textures.
+export const BLOCK_CRACK_STAGES = 8;
+
+// ── damage aggro (this milestone) ──
+// A zombie heading for the base that gets HIT by a player immediately retargets that
+// attacker, overriding any prior per-player "ignore" roll. A damage-forced target is
+// leashed to the (halved) SIGHT range, not chaseRange: if the attacker leaves sight the
+// zombie gives up and returns to the base (re-aggros only on another hit).
 
 // ── question flow ──
 export const QUESTION_DISCONNECT_SKIP_SEC = 5; // re-pick if the called-on player drops

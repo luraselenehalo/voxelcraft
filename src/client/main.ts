@@ -51,6 +51,7 @@ import { ShopScreen } from './ui/mp/ShopScreen';
 import { SurvivalHotbar } from './ui/mp/SurvivalHotbar';
 import { Toasts } from './ui/mp/Toasts';
 import { DamageNumbers } from './net/DamageNumbers';
+import { BlockCracks } from './net/BlockCracks';
 import { buildWeaponModel } from './player/WeaponModel';
 import { NetClient, type JoinInfo, type NetUI } from './net/NetClient';
 import type { Connection } from './net/Connection';
@@ -477,6 +478,7 @@ async function main(): Promise<void> {
   const survivalHotbar = new SurvivalHotbar(app); // co-op 3-slot hotbar (2 weapons + blocks)
   const toasts = new Toasts(app); // co-op pickup notifications (bottom-right)
   const damageNumbers = new DamageNumbers(engine.scene); // floating combat damage numbers
+  const blockCracks = new BlockCracks(engine.scene); // co-op progressive block-break crack overlay
   const questionOverlay = new QuestionOverlay(app); // co-op quiz (offer + answer)
   const gameOverScreen = new GameOverScreen(app); // co-op victory/defeat
   // prep-phase hint banner: "Press M to open the Shop"
@@ -485,6 +487,17 @@ async function main(): Promise<void> {
   shopHint.className = 'hidden';
   shopHint.innerHTML = '🛒 Press <b>M</b> to open the Shop';
   app.appendChild(shopHint);
+
+  // ── cursor ownership ───────────────────────────────────────────────────────────────
+  // Single source of truth for "a UI element currently owns the cursor for THIS client".
+  // While true: a click on empty space must NOT (re)lock the pointer, we must not auto-pop
+  // the pause menu on losing lock, and the deferred re-lock retry must not fire. Every close
+  // handler clears its flag (coopModal='none', questionActive=false, …) BEFORE calling
+  // requestLock, so this reads false there and the deliberate re-lock proceeds.
+  const uiOwnsCursor = (): boolean =>
+    panel !== 'none' || coopModal !== 'none' || (questionActive && questionIsTarget) || chat.isOpen;
+  // veto the Input re-lock retry timer so it can't grab the cursor back behind an open UI
+  input.shouldLock = () => screen === 'playing' && !uiOwnsCursor();
 
   // selecting a weapon slot equips that weapon on the server; slot 2 is block-placement mode
   survivalHotbar.onSelect = (slot) => {
@@ -549,7 +562,7 @@ async function main(): Promise<void> {
   const closeHostPanel = (): void => {
     hostPanel.setVisible(false);
     coopModal = 'none';
-    if (screen === 'playing') input.requestLock();
+    if (screen === 'playing' && !uiOwnsCursor()) input.requestLock();
   };
   const openHostPanel = (): void => {
     if (!net || net.role !== 'host') return;
@@ -566,7 +579,7 @@ async function main(): Promise<void> {
   const closeShop = (): void => {
     shopScreen.setVisible(false);
     coopModal = 'none';
-    if (screen === 'playing' && !input.touch) input.requestLock();
+    if (screen === 'playing' && !uiOwnsCursor()) input.requestLock();
   };
   const openShop = (): void => {
     if (!net || net.role === 'host') return; // host is creative, no shop
@@ -592,6 +605,7 @@ async function main(): Promise<void> {
     if (net) net.dispose(); // defensive: never stack two live NetClients
     questionOverlay.hide();
     gameOverScreen.hide();
+    blockCracks.reset(); // no stale crack overlays carried into a fresh session
     entities.clear(); // drop single-player mobs
 
     const coopEvent = (kind: string, data: unknown): void => {
@@ -622,11 +636,25 @@ async function main(): Promise<void> {
           break;
         }
         case 'blockBreak': {
-          // a zombie smashed a player-placed block — break FX + sound at that cell
+          // a zombie finished smashing a player-placed block — clear its crack overlay + sound.
+          // The fragment burst is spawned by NetClient.applyBlockSet (block→air); don't double it.
           const bd = (data ?? {}) as { x?: number; y?: number; z?: number };
           if (typeof bd.x === 'number' && typeof bd.y === 'number' && typeof bd.z === 'number') {
-            particles.burst(bd.x, bd.y, bd.z, BARRICADE_BLOCK);
+            blockCracks.clear(bd.x, bd.y, bd.z);
             audio.break();
+          }
+          break;
+        }
+        case 'blockCrack': {
+          // progressive crack while a zombie chews a placed block (stage 1..N; 0 = give up)
+          const cd = (data ?? {}) as { x?: number; y?: number; z?: number; stage?: number };
+          if (
+            typeof cd.x === 'number' &&
+            typeof cd.y === 'number' &&
+            typeof cd.z === 'number' &&
+            typeof cd.stage === 'number'
+          ) {
+            blockCracks.set(cd.x, cd.y, cd.z, cd.stage, performance.now());
           }
           break;
         }
@@ -714,16 +742,17 @@ async function main(): Promise<void> {
           isTarget,
           (choice) => {
             net?.sendAnswer(q.id, choice);
-            if (screen === 'playing' && coopModal === 'none') input.requestLock(); // the answer click/key is a gesture
+            questionActive = false; // answered → the question no longer owns the cursor
+            if (screen === 'playing' && !uiOwnsCursor()) input.requestLock(); // the answer click/key is a gesture
           },
         );
       },
       onQuestionResult: (r) => {
-        // re-lock for the answerer if they let it time out without answering (no gesture
-        // came; the click-to-relock fallback also covers it)
-        if (questionIsTarget && screen === 'playing' && coopModal === 'none' && !input.touch) input.requestLock();
+        const wasTarget = questionIsTarget;
         questionActive = false;
         offerActive = false;
+        // re-lock the answerer once the question closes (covers a timeout with no answer gesture)
+        if (wasTarget && screen === 'playing' && !uiOwnsCursor()) input.requestLock();
         questionOverlay.showResult({
           correct: r.correct,
           correctChoice: r.correctChoice,
@@ -931,7 +960,7 @@ async function main(): Promise<void> {
     if (locked) {
       hideAllPanels();
       panel = 'none';
-    } else if (screen === 'playing' && panel === 'none' && coopModal === 'none' && !questionActive) {
+    } else if (screen === 'playing' && !uiOwnsCursor()) {
       pauseMenu.show();
       panel = 'pause';
     }
@@ -943,7 +972,7 @@ async function main(): Promise<void> {
     if (questionActive && questionIsTarget) return; // answering a quiz — clicks go to the answer buttons
     // click-to-(re)lock: a click while playing with no panel re-acquires the pointer
     // (covers any path that left us unlocked); this click only locks, it doesn't act.
-    if (screen === 'playing' && !input.touch && !input.locked && panel === 'none' && coopModal === 'none') {
+    if (screen === 'playing' && !input.touch && !input.locked && !uiOwnsCursor()) {
       input.requestLock();
       return;
     }
@@ -1149,9 +1178,13 @@ async function main(): Promise<void> {
           clearTimeout(qHideTimer);
           qHideTimer = null;
         }
-        if (screen === 'playing' && coopModal === 'none' && !input.touch) input.requestLock();
+        if (screen === 'playing' && !uiOwnsCursor()) input.requestLock();
       }
       damageNumbers.update(dt); // float + fade combat numbers
+      // crack overlays only live during a wave; expire stale ones (missed-clear safety net), and
+      // drop them all at once when the wave ends (covers a server-side zombie reset)
+      if (net.phase === 'wave') blockCracks.update(performance.now());
+      else blockCracks.reset();
       toasts.setLifted(offerActive || questionActive); // keep pickup toasts clear of the question prompt
       // prep-phase shop hint (survival only)
       shopHint.classList.toggle('hidden', !(net.role !== 'host' && net.phase === 'build' && coopModal === 'none'));

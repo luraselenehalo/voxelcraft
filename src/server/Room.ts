@@ -360,7 +360,9 @@ export class Room {
         const ws = activeWeaponStats(c.inv);
         if (this.elapsed - c.lastAttack < ws.cooldownSec) return; // anti-spam: gate the swing rate
         c.lastAttack = this.elapsed;
-        const res = this.zombies.attack(msg.targetId, c.x, c.z, ws.damage, ws.knockback, ws.reach);
+        const res = this.zombies.attack(msg.targetId, c.x, c.z, ws.damage, ws.knockback, ws.reach, c.id, (x, y, z, stage) =>
+          this.broadcastCrack(x, y, z, stage),
+        );
         if (res === 'kill') {
           c.statKills++;
           c.coins += coinsForKill(this.wave); // bounty scales with the wave
@@ -1014,6 +1016,7 @@ export class Room {
         (pid, dmg, fx, fz) => this.damagePlayer(pid, dmg, fx, fz),
         (dmg) => this.damageBase(dmg),
         (x, y, z) => this.zombieBreakBlock(x, y, z),
+        (x, y, z, stage) => this.broadcastCrack(x, y, z, stage),
       );
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
       this.stepQuestions(dt); // mid-wave team questions: schedule + drive the offer/answer flow
@@ -1053,6 +1056,11 @@ export class Room {
       aq.answerTimer -= dt;
       if (aq.answerTimer <= 0) this.resolveQuestion(false, null, aq.q); // timed out
     }
+  }
+
+  /** Progressive block-crack FX while a zombie chews a placed block (stage 1..N; 0 clears). */
+  private broadcastCrack(x: number, y: number, z: number, stage: number): void {
+    this.broadcast({ t: 'event', kind: 'blockCrack', data: { x, y, z, stage } });
   }
 
   /** A zombie finished smashing a player-placed block. Remove it (placed-only, never

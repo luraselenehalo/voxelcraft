@@ -21,6 +21,9 @@ export class Input {
   onWheel: ((dir: number) => void) | null = null;
   onKeyDown: ((code: string) => void) | null = null;
   onLockChange: ((locked: boolean) => void) | null = null;
+  /** Optional veto for the deferred re-lock retry: if it returns false (e.g. a UI opened
+   *  in the 1.3s window), the retry won't grab the cursor back behind the open UI's back. */
+  shouldLock: (() => boolean) | null = null;
 
   constructor(private readonly element: HTMLElement) {
     window.addEventListener('keydown', this.handleKeyDown);
@@ -52,7 +55,11 @@ export class Input {
     // silently. The click's transient activation lasts ~5s, so retry once past the cooldown.
     if (this.lockRetry) clearTimeout(this.lockRetry);
     this.lockRetry = window.setTimeout(() => {
-      if (!this.touch && !this.locked && document.hasFocus()) this.tryLock();
+      // veto the retry if a UI has since taken the cursor (shouldLock) — otherwise this
+      // fires blind and re-locks behind an open shop/question/panel.
+      if (!this.touch && !this.locked && document.hasFocus() && (this.shouldLock ? this.shouldLock() : true)) {
+        this.tryLock();
+      }
     }, 1300);
   }
 
