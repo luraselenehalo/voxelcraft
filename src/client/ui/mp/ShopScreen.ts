@@ -1,4 +1,4 @@
-// Co-op shop (Pass 2). Opened with B during the prep phase. Lets a survival player
+// Co-op shop (Pass 2). Opened with M during the prep phase. Lets a survival player
 // spend coins on weapons (buy/upgrade/sell/drop, max 2 slots), armor, magic power-ups
 // and consumables. The server is authoritative — every button just sends a ShopAction
 // intent and the panel re-renders from the next `inventory` message it receives.
@@ -51,7 +51,7 @@ export class ShopScreen {
     coins.appendChild(this.coinsEl);
     const close = document.createElement('button');
     close.className = 'menu-btn small';
-    close.textContent = 'Close (B)';
+    close.textContent = 'Close (M)';
     close.addEventListener('click', () => this.cb.onClose());
     head.append(title, coins, close);
     card.appendChild(head);

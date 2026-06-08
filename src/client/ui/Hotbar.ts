@@ -44,6 +44,14 @@ export class Hotbar {
       num.textContent = String(i + 1);
       slot.appendChild(num);
 
+      // tap / click a slot to select it (mobile parity with the number keys + wheel)
+      slot.addEventListener('click', () => this.setIndex(i));
+      slot.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        e.stopPropagation(); // don't let the touch fall through to a look-drag
+        this.setIndex(i);
+      });
+
       this.root.appendChild(slot);
       this.slotEls.push(slot);
       this.icons.push(icon);

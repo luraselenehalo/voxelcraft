@@ -1070,37 +1070,50 @@ body.mobile canvas {
 #touch-controls.hidden {
   display: none;
 }
-.tc-look {
+/* left half summons the floating joystick; right half is the look-drag zone */
+.tc-move {
   position: absolute;
   top: 0;
-  right: 0;
+  left: 0;
   bottom: 0;
-  width: 62%;
+  width: 44%;
   pointer-events: auto;
   touch-action: none;
 }
-.tc-joy {
+.tc-look {
   position: absolute;
-  left: 26px;
-  bottom: 28px;
-  width: 124px;
-  height: 124px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.08);
-  border: 2px solid rgba(255, 255, 255, 0.25);
+  top: 0;
+  left: 44%;
+  right: 0;
+  bottom: 0;
   pointer-events: auto;
   touch-action: none;
+}
+/* floating joystick: JS sets left/top to the press point each time; transform centres it */
+.tc-joy {
+  position: absolute;
+  width: 140px; /* radius 70 = JOY_RADIUS 44 + knob radius 26, so the knob stays within the ring */
+  height: 140px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  pointer-events: none; /* the move zone tracks the touch; the base is purely visual */
+  touch-action: none;
+}
+.tc-joy.hidden {
+  display: none;
 }
 .tc-knob {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 56px;
-  height: 56px;
-  margin: -28px 0 0 -28px;
+  width: 52px;
+  height: 52px;
+  margin: -26px 0 0 -26px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.35);
-  border: 2px solid rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.4);
+  border: 2px solid rgba(255, 255, 255, 0.6);
   will-change: transform;
 }
 .tc-btn {
@@ -1112,41 +1125,46 @@ body.mobile canvas {
   justify-content: center;
   border-radius: 50%;
   border: 2px solid rgba(0, 0, 0, 0.5);
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.18);
   color: #fff;
   font-size: 28px;
   text-shadow: 0 1px 2px #000;
   -webkit-tap-highlight-color: transparent;
+  transition: transform 0.05s ease, background 0.05s ease;
 }
 .tc-btn.pressed {
-  background: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.5);
+  transform: scale(0.92); /* clear press feedback (paired with a light haptic) */
 }
+/* primary actions, bottom-right, enlarged + well-spaced so thumbs don't fat-finger between them */
 .tc-attack {
-  right: 28px;
-  bottom: 40px;
-  width: 88px;
-  height: 88px;
-  font-size: 36px;
+  right: 24px;
+  bottom: 30px;
+  width: 96px;
+  height: 96px;
+  font-size: 42px;
 }
 .tc-place {
-  right: 128px;
-  bottom: 66px;
-  width: 64px;
-  height: 64px;
+  right: 138px;
+  bottom: 40px;
+  width: 74px;
+  height: 74px;
+  font-size: 32px;
 }
 .tc-jump {
-  right: 64px;
+  right: 42px;
   bottom: 142px;
-  width: 76px;
-  height: 76px;
+  width: 78px;
+  height: 78px;
+  font-size: 32px;
 }
 .tc-pause {
   top: 14px;
   right: 14px;
-  width: 50px;
-  height: 50px;
+  width: 52px;
+  height: 52px;
   font-size: 22px;
-  border-radius: 10px;
+  border-radius: 12px;
 }
 
 #rotate-hint {
@@ -1289,6 +1307,86 @@ body.mobile canvas {
   height: 50px;
   font-size: 18px;
   border-radius: 10px;
+}
+
+/* ===== mobile parity: quick-use + host touch buttons, sizing, HUD stacking ===== */
+/* survival quick-use (potion/repair): right side, inboard of the action cluster — within the
+   right thumb's reach, off the screen edge, and clear of the left floating-joystick zone */
+.tc-potion {
+  right: 150px;
+  bottom: 126px;
+  width: 60px;
+  height: 60px;
+  font-size: 20px;
+}
+.tc-repair {
+  right: 150px;
+  bottom: 198px;
+  width: 60px;
+  height: 60px;
+  font-size: 20px;
+}
+.tc-btn.empty {
+  opacity: 0.4; /* dim a quick-use button when the count is 0 */
+}
+/* host controls (host has no shop/ready/potion, so these reuse the top-left + above-joystick slots) */
+/* host top row sits at top:72 (below the centred base-HP bar + role chip, which it would
+   otherwise overlap at narrow landscape widths like 640px) */
+.tc-host {
+  top: 72px;
+  left: 14px;
+  width: 52px;
+  height: 52px;
+  font-size: 24px;
+  border-radius: 10px;
+}
+.tc-fly {
+  top: 72px;
+  left: 78px;
+  width: 52px;
+  height: 52px;
+  font-size: 24px;
+  border-radius: 10px;
+}
+.tc-inv {
+  top: 72px;
+  left: 142px;
+  width: 52px;
+  height: 52px;
+  font-size: 24px;
+  border-radius: 10px;
+}
+.tc-down {
+  right: 150px;
+  bottom: 126px;
+  width: 60px;
+  height: 60px;
+  font-size: 24px;
+}
+/* lift the bottom-centre HUD above the look-drag zone (z24) so taps SELECT instead of turning */
+body.mobile #hotbar,
+body.mobile .mp-hotbar {
+  z-index: 26;
+}
+/* the creative #hotbar container is pointer-events:none; re-enable its slots so the lift
+   actually receives taps (the survival .mp-hb-slot already does this). Gaps stay click-through. */
+body.mobile #hotbar .slot {
+  pointer-events: auto;
+}
+/* comfortable ≥48px touch targets inside panels that keep desktop sizes otherwise */
+body.mobile .mp-shop .menu-btn,
+body.mobile .mp-hp-card .menu-btn,
+body.mobile .inv-window .menu-btn {
+  min-height: 48px;
+  padding: 6px 12px;
+}
+body.mobile .mp-shop-row {
+  gap: 8px;
+}
+body.mobile .inv-item,
+body.mobile .inv-slot {
+  width: 52px;
+  height: 52px;
 }
 
 /* ===== this milestone: shop hint, 3-slot hotbar, pickup toasts ===== */

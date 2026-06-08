@@ -704,6 +704,7 @@ async function main(): Promise<void> {
         inventoryHud.setInventory(inv, coins);
         survivalHotbar.setInventory(inv);
         shopScreen.update(inv, coins);
+        touchControls?.setCounts(inv.potions, inv.repairKits); // live counts on the touch quick-use buttons
         controller.speedMultiplier = 1 + inv.speedTier * SPEED_PER_TIER; // Swift Boots
         if (prevInv) for (const t of inventoryGains(prevInv, inv)) toasts.push(t); // pickup notifications
         prevInv = { ...inv, weapons: inv.weapons.map((w) => ({ ...w })) };
@@ -1107,6 +1108,26 @@ async function main(): Promise<void> {
             net.sendVoteSkip(skipVoted);
           }
         },
+        onPotion: () => {
+          if (net && net.role !== 'host') net.sendUseItem('potion');
+        },
+        onRepair: () => {
+          if (net && net.role !== 'host') net.sendUseItem('repairKit');
+        },
+        onHostPanel: () => {
+          if (net && net.role === 'host' && screen === 'playing') {
+            if (coopModal === 'hostpanel') closeHostPanel();
+            else if (coopModal === 'none') openHostPanel();
+          }
+        },
+        onFlyToggle: () => {
+          // host creative flight (equivalent to F / double-tap Space)
+          if (screen === 'playing' && (!net || net.role === 'host')) {
+            player.flying = !player.flying;
+            player.velocity.set(0, 0, 0);
+          }
+        },
+        onInventory: () => toggleInventory(),
       })
     : null;
 
@@ -1137,7 +1158,25 @@ async function main(): Promise<void> {
     // touch devices have no pointer lock — "engaged" means playing with no panel/modal open
     const engaged = input.touch ? panel === 'none' && coopModal === 'none' : input.locked;
     const active = screen === 'playing' && engaged && !chat.isOpen && !net?.paused;
-    if (touchControls) touchControls.setVisible(active && !questionActive && !offerActive);
+    if (touchControls) {
+      // Unified rule: show the touch HUD only while playing with NO panel/modal/overlay owning
+      // the screen — derived from the SAME uiOwnsCursor() that gates pointer-lock (inventory,
+      // shop, host panel, settings, skins, pause, menu/lobby, chat) so the two can't drift. The
+      // explicit !questionActive covers a question for ANYONE (target or watcher; uiOwnsCursor's
+      // questionIsTarget term is for the pointer-lock callers), plus the offer/pause states.
+      const touchHudVisible =
+        screen === 'playing' && !uiOwnsCursor() && !questionActive && !offerActive && !net?.paused;
+      touchControls.setVisible(touchHudVisible);
+      if (touchHudVisible) touchControls.tick(dt); // auto-repeat the held attack/place actions
+      // role-based button groups, recomputed every frame so single-player (net === null) also
+      // gets the creative buttons — not just co-op (the host panel button stays co-op-only).
+      const playing = screen === 'playing';
+      touchControls.setSurvival(playing && !!net && net.role !== 'host'); // potion + repair
+      touchControls.setCoopMode(!!net && net.role !== 'host' && net.phase === 'build'); // shop + ready
+      touchControls.setHost(playing && !!net && net.role === 'host'); // host control panel
+      touchControls.setCreative(playing && (!net || net.role === 'host')); // fly + inventory + descend (host OR SP)
+      if (net) touchControls.setReadyLabel(`✅${net.skipVotes}/${net.skipNeeded}`);
+    }
 
     if (active) {
       controller.update(dt);
@@ -1164,10 +1203,6 @@ async function main(): Promise<void> {
       baseHpBar.setPlayer(net.hp, maxHpFor(net.inv));
       waveBanner.update(net.phase, net.wave, net.phaseTimer, net.zombiesLeft, net.skipVotes, net.skipNeeded);
       if (net.phase !== 'build' && skipVoted) skipVoted = false; // votes reset when prep ends
-      if (touchControls) {
-        touchControls.setCoopMode(net.role !== 'host' && net.phase === 'build');
-        touchControls.setReadyLabel(`✅${net.skipVotes}/${net.skipNeeded}`);
-      }
       questionOverlay.tick(); // self-counts (works during the wave, where phaseTimer is -1)
       // a question only lives during a wave; if the wave ended mid-question, tidy it up
       if (net.phase !== 'wave' && (offerActive || questionActive)) {

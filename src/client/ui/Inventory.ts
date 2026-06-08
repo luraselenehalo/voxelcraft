@@ -111,6 +111,7 @@ export class Inventory {
     if (item) {
       if (this.carry === null) {
         this.setCarry(Number(item.dataset.block) as Block);
+        this.moveCursor(e.clientX, e.clientY); // seed position so the icon doesn't flash at 0,0 on touch
       } else {
         // clicking the item area while carrying = cancel (Minecraft-creative style)
         this.setCarry(null);
@@ -133,9 +134,19 @@ export class Inventory {
   }
 
   private readonly onMouseMove = (e: MouseEvent): void => {
-    this.cursorEl.style.left = `${e.clientX}px`;
-    this.cursorEl.style.top = `${e.clientY}px`;
+    this.moveCursor(e.clientX, e.clientY);
   };
+
+  // touch has no mousemove, so the carried block would freeze mid-screen — track the finger
+  private readonly onTouchMove = (e: TouchEvent): void => {
+    const t = e.touches[0];
+    if (t) this.moveCursor(t.clientX, t.clientY);
+  };
+
+  private moveCursor(x: number, y: number): void {
+    this.cursorEl.style.left = `${x}px`;
+    this.cursorEl.style.top = `${y}px`;
+  }
 
   private refresh(): void {
     const slots = this.hotbar.getSlots();
@@ -155,9 +166,11 @@ export class Inventory {
     if (open) {
       this.refresh();
       window.addEventListener('mousemove', this.onMouseMove);
+      window.addEventListener('touchmove', this.onTouchMove, { passive: true });
     } else {
       this.setCarry(null);
       window.removeEventListener('mousemove', this.onMouseMove);
+      window.removeEventListener('touchmove', this.onTouchMove);
     }
   }
 
