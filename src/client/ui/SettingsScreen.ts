@@ -21,6 +21,8 @@ export class SettingsScreen {
     title.textContent = 'Settings';
     win.appendChild(title);
 
+    win.appendChild(this.gamemodeChoice());
+    win.appendChild(this.hint('Survival: blocks take time to mine and are consumed when placed. Creative: build freely and fly.'));
     win.appendChild(this.graphicsChoice());
     win.appendChild(this.hint('Fast caps render distance & resolution and uses flat lighting (no shadows).'));
     win.appendChild(this.slider('Render Distance', 'renderDistance', 2, 16, 1, (v) => `${v} chunks`));
@@ -74,6 +76,45 @@ export class SettingsScreen {
   }
 
   /** Segmented Fancy / Fast graphics selector. */
+  /** Grey the gamemode control out while a co-op session owns the rules. */
+  setModeLocked(locked: boolean): void {
+    this.modeSeg?.classList.toggle('disabled', locked);
+    this.modeLocked = locked;
+  }
+
+  private modeSeg: HTMLDivElement | null = null;
+  private modeLocked = false;
+
+  private gamemodeChoice(): HTMLDivElement {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const name = document.createElement('label');
+    name.textContent = 'Game Mode';
+    const seg = document.createElement('div');
+    seg.className = 'setting-seg';
+    this.modeSeg = seg;
+
+    const mk = (label: string, mode: Settings['gamemode']): HTMLButtonElement => {
+      const b = document.createElement('button');
+      b.className = 'seg-btn';
+      b.textContent = label;
+      b.classList.toggle('active', this.settings.gamemode === mode);
+      b.addEventListener('click', () => {
+        if (this.modeLocked || this.settings.gamemode === mode) return;
+        this.settings.gamemode = mode;
+        creativeBtn.classList.toggle('active', mode === 'creative');
+        survivalBtn.classList.toggle('active', mode === 'survival');
+        this.onChange({ gamemode: mode });
+      });
+      return b;
+    };
+    const creativeBtn = mk('Creative', 'creative');
+    const survivalBtn = mk('Survival', 'survival');
+    seg.append(creativeBtn, survivalBtn);
+    row.append(name, seg);
+    return row;
+  }
+
   private graphicsChoice(): HTMLDivElement {
     const row = document.createElement('div');
     row.className = 'setting-row';

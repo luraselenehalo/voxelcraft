@@ -92,6 +92,51 @@ export interface BlockType {
 /** Max block-light level (Minecraft uses 15). */
 export const MAX_LIGHT = 15;
 
+/** Hardness marker: this block can never be broken. */
+export const UNBREAKABLE = -1;
+
+/**
+ * Minecraft block hardness, driving how long a block takes to mine (see shared/mining.ts).
+ * 0 = instant, -1 = unbreakable. Declared as a Record<Block, …> ON PURPOSE: the compiler
+ * then refuses to build until a newly added block has a considered value, instead of
+ * silently defaulting it to instant-break.
+ */
+export const HARDNESS: Record<Block, number> = {
+  [Block.Air]: 0,
+  [Block.Grass]: 0.6,
+  [Block.Dirt]: 0.5,
+  [Block.Stone]: 1.5,
+  [Block.Sand]: 0.5,
+  [Block.Log]: 2,
+  [Block.Leaves]: 0.2,
+  [Block.Water]: 100, // never targetable (isLiquid), listed for completeness
+  [Block.Snow]: 0.2,
+  [Block.Cobblestone]: 2,
+  [Block.Planks]: 2,
+  [Block.Glass]: 0.3,
+  [Block.Bedrock]: UNBREAKABLE,
+  [Block.Gravel]: 0.6,
+  [Block.Bricks]: 2,
+  [Block.StoneBricks]: 1.5,
+  [Block.Sandstone]: 0.8,
+  [Block.Glowstone]: 0.3,
+  [Block.WoolWhite]: 0.8,
+  [Block.WoolRed]: 0.8,
+  [Block.WoolYellow]: 0.8,
+  [Block.WoolGreen]: 0.8,
+  [Block.WoolBlue]: 0.8,
+  [Block.WoolBlack]: 0.8,
+  [Block.TallGrass]: 0,
+  [Block.Poppy]: 0,
+  [Block.Dandelion]: 0,
+  [Block.Candle]: 0.1,
+};
+
+export function hardnessOf(id: number): number {
+  const h = HARDNESS[id as Block];
+  return h === undefined ? 0 : h;
+}
+
 function uniform(t: number): { top: number; bottom: number; side: number } {
   return { top: t, bottom: t, side: t };
 }

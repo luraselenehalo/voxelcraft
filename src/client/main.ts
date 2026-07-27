@@ -28,6 +28,7 @@ import { Controller } from './player/Controller';
 import { raycastVoxel, type RayHit } from './player/Raycaster';
 import { buildFirstPersonArm, buildTexturedArm, skinTextureFromDataURL } from './player/PlayerModel';
 import { buildHeldItem } from './player/HeldItem';
+import { Mining } from './player/Mining';
 import { Avatar } from './player/Avatar';
 import { EntityManager } from './entities/EntityManager';
 
@@ -353,7 +354,17 @@ async function main(): Promise<void> {
     onSkins: () => openSkins('pause'),
     onQuit: backToTitle,
   });
-  const settingsScreen = new SettingsScreen(app, settings, changeSettings, closeSettings);
+  const settingsScreen = new SettingsScreen(
+    app,
+    settings,
+    (partial) => {
+      // a gamemode change has side effects (stop mining, drop creative flight), so route
+      // it through the one handler instead of letting it slip in as a plain setting
+      if (partial.gamemode && partial.gamemode !== save.getSettings().gamemode) setGamemode(partial.gamemode);
+      else changeSettings(partial);
+    },
+    closeSettings,
+  );
   const skinScreen = new SkinScreen(
     app,
     settings.skinId,
@@ -387,8 +398,26 @@ async function main(): Promise<void> {
   const runCommand = (cmd: string, args: string[]): void => {
     switch (cmd) {
       case 'help':
-        chat.addMessage('Commands: /time <day|night|noon|0..1> /tp <x y z> /give <block> /rd <n> /freeze /clear');
+        chat.addMessage(
+          'Commands: /gamemode <creative|survival> /time <day|night|noon|0..1> /tp <x y z> /give <block> /rd <n> /freeze /clear',
+        );
         break;
+      case 'gamemode':
+      case 'gm': {
+        if (net) {
+          chat.addMessage('Game mode is fixed in a co-op session.');
+          break;
+        }
+        const a = (args[0] ?? '').toLowerCase();
+        const mode = a === 'survival' || a === 's' || a === '1' ? 'survival' : a === 'creative' || a === 'c' || a === '0' ? 'creative' : null;
+        if (!mode) {
+          chat.addMessage(`Usage: /gamemode <creative|survival>  (now: ${save.getSettings().gamemode})`);
+          break;
+        }
+        setGamemode(mode);
+        chat.addMessage(`Game mode: ${mode}`);
+        break;
+      }
       case 'time': {
         const a = (args[0] ?? '').toLowerCase();
         const named: Record<string, number> = { day: 0.5, noon: 0.5, night: 0.0, midnight: 0.0, sunrise: 0.25, sunset: 0.75 };
@@ -606,6 +635,8 @@ async function main(): Promise<void> {
     questionOverlay.hide();
     gameOverScreen.hide();
     blockCracks.reset(); // no stale crack overlays carried into a fresh session
+    mining.stop(); // abandon any single-player dig in progress
+    settingsScreen.setModeLocked(true); // co-op rules are the server's, not a local setting
     entities.clear(); // drop single-player mobs
 
     const coopEvent = (kind: string, data: unknown): void => {
@@ -892,6 +923,48 @@ async function main(): Promise<void> {
     );
   };
 
+  /** Single-player survival? (co-op has its own server-authoritative rules.) */
+  const survivalLocal = (): boolean => !net && save.getSettings().gamemode === 'survival';
+
+  /** Destroy a block in single-player. The one funnel: world → save → re-mesh → FX. */
+  const completeBreak = (x: number, y: number, z: number, id: number): void => {
+    if (id === Block.Air || id === Block.Bedrock) return;
+    if (!world.setBlock(x, y, z, Block.Air)) return;
+    save.recordEdit(x, y, z, Block.Air);
+    chunks.markDirty(world.affectedChunks(x, y, z));
+    chunks.notifyEdit(x, y, z, id, Block.Air);
+    particles.burst(x, y, z, id);
+    audio.break();
+  };
+
+  // Hold-to-break. Single-player only — co-op breaking is an intent sent to the server,
+  // which owns the timing, so `mining` is never driven while `net` is set.
+  const mining = new Mining({
+    onStage: (x, y, z, stage) => blockCracks.set(x, y, z, stage, performance.now()),
+    onFeedback: (x, y, z, id) => {
+      particles.burst(x, y, z, id, 2); // a couple of dust flecks, not a full shatter
+      audio.break();
+    },
+    onBreak: (cell) => completeBreak(cell.x, cell.y, cell.z, cell.id),
+  });
+  // TouchControls re-fires onAttack every ~0.22s while the button is held; treat a recent
+  // fire as "still holding" so mobile drives the same state machine as a held mouse button.
+  let touchAttackUntil = 0;
+  const attackHeld = (): boolean => input.isMouseDown(0) || performance.now() < touchAttackUntil;
+  /** Minecraft repeats placement every 4 ticks while the use button is held. */
+  const PLACE_REPEAT_SEC = 0.2;
+  let placeRepeat = 0;
+
+  /** Switch single-player game mode (Settings screen + /gamemode). */
+  const setGamemode = (mode: 'creative' | 'survival'): void => {
+    changeSettings({ gamemode: mode });
+    mining.stop(); // a half-dug block must not carry across a mode change
+    if (mode === 'survival') {
+      player.flying = false; // flight is creative-only
+      player.velocity.set(0, 0, 0);
+    }
+  };
+
   const tryBreak = (): void => {
     if (net?.ghost) return; // ghosts can't interact
     // co-op: a zombie in reach takes priority over breaking a block (melee)
@@ -912,13 +985,7 @@ async function main(): Promise<void> {
       audio.break();
       return;
     }
-    if (world.setBlock(x, y, z, Block.Air)) {
-      save.recordEdit(x, y, z, Block.Air);
-      chunks.markDirty(world.affectedChunks(x, y, z));
-      chunks.notifyEdit(x, y, z, id, Block.Air);
-      particles.burst(x, y, z, id);
-      audio.break();
-    }
+    completeBreak(x, y, z, id);
   };
 
   const tryPlace = (): void => {
@@ -977,8 +1044,10 @@ async function main(): Promise<void> {
       input.requestLock();
       return;
     }
-    if (button === 0) tryBreak();
-    else if (button === 2) tryPlace();
+    // Single-player breaking runs from the frame loop (hold-to-break), so a press here
+    // would double-break. Co-op keeps the one-shot click: it is an intent, not a timer.
+    if (button === 0 && net) tryBreak();
+    else if (button === 2 && net) tryPlace();
     if (button === 0 || button === 2) triggerSwing();
   };
 
@@ -1036,6 +1105,7 @@ async function main(): Promise<void> {
     } else if (code === 'KeyF') {
       // host flies; survival F is the question-accept handled above (no fly)
       if (net && net.role !== 'host') return;
+      if (survivalLocal()) return; // flight is a creative ability
       player.flying = !player.flying;
       player.velocity.set(0, 0, 0);
     } else if (code === 'Space') {
@@ -1086,7 +1156,8 @@ async function main(): Promise<void> {
   const touchControls = mobile
     ? new TouchControls(app, input, {
         onAttack: () => {
-          tryBreak();
+          touchAttackUntil = performance.now() + 350; // "still held" for the mining loop
+          if (net) tryBreak(); // co-op: one intent per tap, the server owns the timing
           triggerSwing();
         },
         onPlace: () => {
@@ -1286,6 +1357,26 @@ async function main(): Promise<void> {
     } else {
       highlight.visible = false;
       currentHit = null;
+    }
+
+    // hold-to-break / hold-to-place (single-player; co-op sends one intent per click)
+    if (!net) {
+      const cell =
+        active && currentHit
+          ? { x: currentHit.x, y: currentHit.y, z: currentHit.z, id: world.getBlock(currentHit.x, currentHit.y, currentHit.z) }
+          : null;
+      mining.update(dt, active && attackHeld(), cell, !survivalLocal());
+      blockCracks.update(performance.now()); // expire decals the mining loop stopped refreshing
+      if (active && input.isMouseDown(2)) {
+        placeRepeat -= dt;
+        if (placeRepeat <= 0) {
+          placeRepeat = PLACE_REPEAT_SEC;
+          tryPlace();
+          triggerSwing();
+        }
+      } else {
+        placeRepeat = 0; // next press acts immediately
+      }
     }
     crosshair.style.display = active ? 'block' : 'none';
 

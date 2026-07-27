@@ -59,6 +59,7 @@ interface Crack {
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   expire: number;
+  stage: number; // last stage applied, so a per-frame set() doesn't re-flag the material
 }
 
 export class BlockCracks {
@@ -92,11 +93,15 @@ export class BlockCracks {
       mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
       mesh.renderOrder = 3;
       this.scene.add(mesh);
-      e = { mesh, mat, expire: 0 };
+      e = { mesh, mat, expire: 0, stage: idx };
       this.active.set(key, e);
-    } else {
+    } else if (e.stage !== idx) {
+      // Only when the stage ACTUALLY changes. Client-side mining refreshes this cell every
+      // frame to keep the TTL alive; flagging needsUpdate 60×/s would re-upload the
+      // material each time for no visual difference.
       e.mat.map = this.textures[idx]!;
       e.mat.needsUpdate = true;
+      e.stage = idx;
     }
     e.expire = nowMs + CRACK_TTL_MS;
   }

@@ -42,8 +42,9 @@ export class Particles {
     this.material = new THREE.MeshLambertMaterial({ map: atlas.texture });
   }
 
-  /** Spawn a fragment burst for a block destroyed at (x,y,z). */
-  burst(x: number, y: number, z: number, blockId: Block): void {
+  /** Spawn a fragment burst for a block destroyed at (x,y,z).
+   *  `want` lets mining emit a couple of dust flecks instead of a full shatter. */
+  burst(x: number, y: number, z: number, blockId: Block, want = PER_BURST): void {
     const def = BLOCKS[blockId];
     if (!def) return;
     const tile = def.textures.side;
@@ -56,7 +57,7 @@ export class Particles {
     const fw = tu * 0.35;
     const fh = tv * 0.35;
 
-    const count = Math.min(PER_BURST, MAX_PARTICLES - this.active.length);
+    const count = Math.min(want, MAX_PARTICLES - this.active.length);
     for (let i = 0; i < count; i++) {
       const size = 0.09 + Math.random() * 0.07;
       const geo = new THREE.BoxGeometry(1, 1, 1);

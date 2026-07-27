@@ -1,6 +1,10 @@
 import { Block } from '../blocks/registry';
 
+export type GameMode = 'creative' | 'survival';
+
 export interface Settings {
+  /** creative = instant break, infinite blocks, flight. survival = the mining loop. */
+  gamemode: GameMode;
   renderDistance: number;
   fov: number;
   /** look-speed multiplier of the default (0.2..3) */
@@ -37,6 +41,7 @@ export const DEFAULT_HOTBAR: number[] = [
 ];
 
 export const DEFAULT_SETTINGS: Settings = {
+  gamemode: 'creative', // existing worlds are creative; survival is opt-in
   renderDistance: 6,
   fov: 72,
   mouseSensitivity: 1,
@@ -66,6 +71,9 @@ export function mergeSettings(partial: Partial<Settings> | null | undefined): Se
   s.volume = clamp(s.volume, 0, 1);
   s.resolution = clamp(s.resolution, 0.5, 2);
   s.dayLengthSeconds = clamp(s.dayLengthSeconds, 30, 1200);
+  // anything not coerced here survives from IndexedDB verbatim, so a garbage stored value
+  // would leak straight into gameplay checks
+  s.gamemode = s.gamemode === 'survival' ? 'survival' : 'creative';
   s.fancy = s.fancy !== false;
   s.autoPerformance = s.autoPerformance !== false;
   s.invertY = !!s.invertY;

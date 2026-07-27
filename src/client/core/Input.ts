@@ -5,6 +5,8 @@
  */
 export class Input {
   private readonly down = new Set<string>();
+  /** mouse buttons currently held — hold-to-break/place polls this every frame */
+  private readonly buttons = new Set<number>();
   locked = false;
   /** touch device: on-screen controls drive movement/look instead of pointer lock */
   touch = false;
@@ -18,6 +20,7 @@ export class Input {
   private lockRetry = 0; // pending re-lock retry timer (browser blocks re-lock ~1.25s after Esc)
 
   onPointerDown: ((button: number) => void) | null = null;
+  onPointerUp: ((button: number) => void) | null = null;
   onWheel: ((dir: number) => void) | null = null;
   onKeyDown: ((code: string) => void) | null = null;
   onLockChange: ((locked: boolean) => void) | null = null;
@@ -30,6 +33,9 @@ export class Input {
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
     element.addEventListener('mousedown', this.handleMouseDown);
+    // mouseup on WINDOW, not the element: releasing the button outside the canvas (or
+    // after pointer lock drops) must still register, or mining latches on forever
+    window.addEventListener('mouseup', this.handleMouseUp);
     element.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('mousemove', this.handleMouseMove);
     window.addEventListener('wheel', this.handleWheel, { passive: false });
@@ -38,6 +44,19 @@ export class Input {
 
   isDown(code: string): boolean {
     return this.down.has(code);
+  }
+
+  /** Is a mouse button held right now? (0 = attack/break, 2 = use/place) */
+  isMouseDown(button: number): boolean {
+    return this.buttons.has(button);
+  }
+
+  /** Force-release every held button — used when a UI takes over mid-drag. */
+  releaseButtons(): void {
+    for (const b of [...this.buttons]) {
+      this.buttons.delete(b);
+      this.onPointerUp?.(b);
+    }
   }
 
   /** Returns the accumulated mouse movement since last call and resets it. */
@@ -106,11 +125,20 @@ export class Input {
 
   private handleBlur = (): void => {
     this.down.clear();
+    this.releaseButtons(); // alt-tabbing away must not leave the player mining forever
   };
 
   private handleMouseDown = (e: MouseEvent): void => {
     if (!this.locked) return;
+    this.buttons.add(e.button);
     this.onPointerDown?.(e.button);
+  };
+
+  private handleMouseUp = (e: MouseEvent): void => {
+    // deliberately NOT gated on `locked`: the button may have gone down while locked and
+    // come up after the lock was lost, and that release still has to be seen
+    if (!this.buttons.delete(e.button)) return;
+    this.onPointerUp?.(e.button);
   };
 
   private handleContextMenu = (e: Event): void => {
@@ -131,7 +159,10 @@ export class Input {
 
   private handlePointerLockChange = (): void => {
     this.locked = document.pointerLockElement === this.element;
-    if (!this.locked) this.down.clear();
+    if (!this.locked) {
+      this.down.clear();
+      this.releaseButtons();
+    }
     this.onLockChange?.(this.locked);
   };
 
@@ -140,6 +171,7 @@ export class Input {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
     this.element.removeEventListener('mousedown', this.handleMouseDown);
+    window.removeEventListener('mouseup', this.handleMouseUp);
     this.element.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('mousemove', this.handleMouseMove);
     window.removeEventListener('wheel', this.handleWheel);
