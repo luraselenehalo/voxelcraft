@@ -1,4 +1,6 @@
-// Block definitions. `id` is what we store in the chunk's Uint8Array.
+// Block definitions. `id` is what we store in the chunk's Uint16 voxel array (so the
+// old 255-id ceiling is gone); per-block orientation/variant bits live in the chunk's
+// separate, lazily-allocated state plane — see shared/Chunk.ts.
 // `textures` reference tile indices in the procedural atlas (see mesh/TextureAtlas.ts).
 
 export enum Block {

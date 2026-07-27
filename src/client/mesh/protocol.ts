@@ -12,12 +12,17 @@ export interface MeshRequest {
   cx: number;
   cy: number;
   cz: number;
-  /** padded 18³ voxel volume */
-  volume: Uint8Array;
+  /** padded 18³ voxel volume (Uint16: block ids are no longer capped at 255) */
+  volume: Uint16Array;
   /** padded 18³ sky-light volume (0..15) */
   sky: Uint8Array;
   /** padded 18³ block-light volume (0..15) */
   block: Uint8Array;
+  /**
+   * padded 18³ per-block state volume, or null when nothing in range is stateful.
+   * Omitted for stateless terrain so the common case transfers nothing extra.
+   */
+  state?: Uint8Array | null;
   /** Fancy = smooth lighting + AO; Fast = flat per-face */
   smooth: boolean;
 }

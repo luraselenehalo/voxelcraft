@@ -94,13 +94,21 @@ function finalize(b: Builder): MeshArrays | null {
  * `smooth` = Fancy: per-vertex AO + averaged light; otherwise Fast: flat per face.
  */
 export function buildChunkMesh(
-  volume: Uint8Array,
+  volume: Uint16Array,
   skyVol: Uint8Array,
   blockVol: Uint8Array,
+  /**
+   * Padded per-block state volume, or null when nothing in range is stateful.
+   * Every block is stateless today, so this is always null — it exists so that adding
+   * non-cube geometry (slabs, stairs, doors, wall torches) is a change to THIS file
+   * only, not another pass over the chunk format, the save file and the worker protocol.
+   */
+  stateVol: Uint8Array | null,
   tables: MesherTables,
   atlas: AtlasInfo,
   smooth: boolean,
 ): ChunkMeshResult {
+  void stateVol; // consumed in P5 (non-cube block shapes)
   const opaqueB = newBuilder();
   const transB = newBuilder();
   const cutoutB = newBuilder();

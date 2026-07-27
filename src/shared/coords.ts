@@ -23,7 +23,7 @@ export function worldToLocal(w: number): number {
   return ((w % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
 }
 
-/** local (x,y,z) → flat index into the chunk's Uint8Array */
+/** local (x,y,z) → flat index into the chunk's voxel / light / state arrays */
 export function localIndex(x: number, y: number, z: number): number {
   return x + y * CHUNK_SIZE + z * CHUNK_SIZE_SQ;
 }

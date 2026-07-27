@@ -44,8 +44,8 @@ co-op ห้องเรียน (Classroom Survival) พัง และไม
 
 | เฟส | เนื้อหา | รากฐาน |
 |---|---|---|
-| **P0** | **MP Hardening** — กัน crash / soft-lock / โกง | — |
-| **P1** | **Format prep** — `voxels` → `Uint16Array` + `states` แบบ lazy alloc, bump save version, worker protocol รับ state (ยังไม่มีบล็อกใหม่) | F3a |
+| **P0** ✅ | **MP Hardening** — กัน crash / soft-lock / โกง | — |
+| **P1** ✅ | **Format prep** — `voxels` → `Uint16Array` + `states` แบบ lazy alloc, bump save version, worker protocol รับ state (ยังไม่มีบล็อกใหม่) | F3a |
 | **P2** | **วงจรขุด** — กดค้างทุบ + hardness + รอยแตก + ของหล่นเป็น entity + ช่องเก็บของมีจำนวนจริง 9+27 | F1a |
 | **P3** | **Survival gamemode** — เลือด/ดาเมจตก/ตาย/เกิดใหม่ + สลับ creative↔survival + มอนสเตอร์เกิดในที่มืด + Torch | F2 |
 | **P4** | **เครื่องมือ** — tier + ความเร็วขุด + ความทน + คราฟต์ขั้นต่ำ (2×2 สำหรับเครื่องมือ) | F1b |
@@ -159,3 +159,30 @@ npx tsx scripts/p0-hardening.ts
   ห่าง ๆ ยังกระโดดได้ ~36 บล็อกต่อ 2 วินาที (เร็วกว่าปกติราว 2 เท่า) บันทึกไว้ในคอมเมนต์ `acceptMove`
 - ไม่แตะ kick ให้กันการรีเฟรชแท็บ (token เป็นของ client, sessionStorage ต่อแท็บ) — ต้องผูกกับ IP ถึงจะปิดสนิท
 - ไม่ทำ owner-tagging ของบล็อกที่วาง (จะเปลี่ยนพฤติกรรมซอมบี้/เพื่อนร่วมทีม ควรตัดสินใจแยก)
+
+## 5. P1 — Chunk format prep (เสร็จ 2026-07-27)
+
+### 5.1 การตัดสินใจ
+
+| | เลือก | เหตุผล |
+|---|---|---|
+| block id | `Uint16Array` | slab/บันได/รั้ว/ประตู × วัสดุ ทะลุ 256 แน่ (ตอนนี้ใช้ 28); ย้ายทีหลังต้องแตะ save + worker + lighting hot path พร้อมกัน |
+| per-block state | `Uint8Array \| null` **lazy** | terrain ไม่มี state → ไม่จ่ายอะไรเลย; chunk ที่มีบล็อกมี state ค่อย alloc 4KB |
+| state ใน worker | `state?` ส่งเฉพาะตอนจำเป็น | `needsStateVolume()` เช็ค 27 chunk ด้วย map lookup แทนอ่าน world เพิ่ม 5832 ครั้ง/mesh |
+| save migration | `ver` ในตัว record ไม่ bump `DB_VERSION` | id เก็บเป็น JS number อยู่แล้ว → v1 โหลดได้ตรง ๆ, ไม่ต้องเขียน upgrade path |
+
+**ต้นทุนหน่วยความจำ:** sub-chunk 12KB → 16KB (+33%). render distance 16 ≈ 104MB → 139MB;
+มือถือ (rd 6, บังคับ Fast) ≈ 21MB. รับได้ และ `states` แบบ lazy ชดเชยไว้ส่วนหนึ่ง
+
+### 5.2 เกณฑ์ผ่าน
+
+1. ✅ `npm run build` ผ่าน
+2. ✅ `scripts/p1-format.ts` — 33 checks (ไม่ต้องมี server)
+   - id 5000 / 65535 round-trip (Uint8 จะ wrap เป็น 136)
+   - state plane ไม่ถูก alloc จนกว่าจะมีบล็อกที่มี state จริง
+   - เปลี่ยนเฉพาะ state = mark dirty; เขียนซ้ำค่าเดิม = no-op
+   - **บล็อกตัน 16³ → 1536 quads เป๊ะ**, เหลือ 1024 เมื่อเพื่อนบ้านตัน (จับ format พังแบบเงียบ)
+   - ส่ง state volume เข้า mesher แล้วผลลัพธ์ไม่เปลี่ยน (inert จนถึง P5)
+3. ✅ MP ไม่กระทบ: `p0-hardening` 38/38, `m4-smoke`/`m4-combat`/`p2-economy`/`p5-zombie` ผ่านครบ
+4. ⏳ **ต้องเช็คด้วยตา** (Claude มองภาพที่เรนเดอร์ไม่เห็น + preview headless throttle rAF):
+   เปิด `npm run dev` → เดินดูโลก ต้องไม่มีหน้าโหว่/รอยต่อ chunk, ทุบ-วางบล็อกได้, refresh แล้วการแก้ยังอยู่

@@ -9,9 +9,21 @@ const STORE_EDITS = 'edits';
 const STORE_META = 'meta';
 const SAVE_DEBOUNCE_MS = 800;
 
+/** Block id (16 bits) + state (8 bits) in one JS number, so the edit map stays flat. */
+function pack(id: number, state: number): number {
+  return (id & 0xffff) | ((state & 0xff) << 16);
+}
+
+/** Save format version written into each record. Absent → the original (v1) layout,
+ *  which had no per-block state. Block ids widened to Uint16 in v2, but ids were always
+ *  stored as plain JS numbers here, so v1 records load unchanged. */
+const SAVE_FORMAT = 2;
+
 interface StoredEdits {
+  ver?: number; // undefined = v1
   i: number[]; // local indices
   v: number[]; // block ids
+  s?: number[]; // per-block state bits (v2+); omitted entirely when all zero
 }
 
 /**
@@ -25,6 +37,7 @@ export class SaveManager {
   private settings: Settings = mergeSettings(null);
   /** true when no settings were stored yet (lets us auto-pick a device preset once) */
   private firstRun = true;
+  /** chunkKey → (local index → block id packed with its state: id | state<<16) */
   private readonly edits = new Map<ChunkKey, Map<number, number>>();
   private readonly dirty = new Set<ChunkKey>();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -56,7 +69,10 @@ export class SaveManager {
         const stored = values[i];
         if (!stored) continue;
         const map = new Map<number, number>();
-        for (let j = 0; j < stored.i.length; j++) map.set(stored.i[j]!, stored.v[j]!);
+        for (let j = 0; j < stored.i.length; j++) {
+          // v1 records have no `s` — every block was stateless, so 0 is exactly right
+          map.set(stored.i[j]!, pack(stored.v[j]!, stored.s?.[j] ?? 0));
+        }
         this.edits.set(keys[i]!, map);
       }
 
@@ -95,16 +111,16 @@ export class SaveManager {
   applyEdits(chunk: Chunk): void {
     const map = this.edits.get(chunkKey(chunk.cx, chunk.cy, chunk.cz));
     if (!map) return;
-    for (const [idx, id] of map) {
+    for (const [idx, packed] of map) {
       const lx = idx & 15;
       const ly = (idx >> 4) & 15;
       const lz = (idx >> 8) & 15;
-      chunk.set(lx, ly, lz, id);
+      chunk.set(lx, ly, lz, packed & 0xffff, packed >>> 16);
     }
   }
 
   /** Record a player edit at world coords and schedule a debounced save. */
-  recordEdit(x: number, y: number, z: number, id: number): void {
+  recordEdit(x: number, y: number, z: number, id: number, state = 0): void {
     const key = chunkKey(worldToChunk(x), worldToChunk(y), worldToChunk(z));
     const idx = localIndex(worldToLocal(x), worldToLocal(y), worldToLocal(z));
     let map = this.edits.get(key);
@@ -112,7 +128,7 @@ export class SaveManager {
       map = new Map();
       this.edits.set(key, map);
     }
-    map.set(idx, id);
+    map.set(idx, pack(id, state));
     this.dirty.add(key);
     this.scheduleSave();
   }
@@ -139,7 +155,21 @@ export class SaveManager {
         await tx.store.delete(key);
         continue;
       }
-      const stored: StoredEdits = { i: [...map.keys()], v: [...map.values()] };
+      const idx: number[] = [];
+      const ids: number[] = [];
+      const states: number[] = [];
+      let anyState = false;
+      for (const [i, packed] of map) {
+        idx.push(i);
+        ids.push(packed & 0xffff);
+        const s = packed >>> 16;
+        states.push(s);
+        if (s !== 0) anyState = true;
+      }
+      // keep stateless worlds byte-identical in size to the old format
+      const stored: StoredEdits = anyState
+        ? { ver: SAVE_FORMAT, i: idx, v: ids, s: states }
+        : { ver: SAVE_FORMAT, i: idx, v: ids };
       await tx.store.put(stored, key);
     }
     await tx.done;

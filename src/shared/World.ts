@@ -81,19 +81,28 @@ export class World {
     return chunk.get(worldToLocal(x), worldToLocal(y), worldToLocal(z));
   }
 
+  /** Per-block state bits at world coords (orientation, slab half, …). 0 if stateless. */
+  getState(x: number, y: number, z: number): number {
+    if (y < 0 || y >= WORLD_HEIGHT) return 0;
+    const chunk = this.chunkAt(worldToChunk(x), worldToChunk(y), worldToChunk(z));
+    if (!chunk) return 0;
+    return chunk.getState(worldToLocal(x), worldToLocal(y), worldToLocal(z));
+  }
+
   /**
    * Sets a block at world coords. Returns true if it changed (and which chunk
    * keys were affected, so callers can mark neighbours dirty for edge re-mesh).
+   * `state` carries per-block bits; 0 (the default) for every block today.
    */
-  setBlock(x: number, y: number, z: number, id: number): boolean {
+  setBlock(x: number, y: number, z: number, id: number, state = 0): boolean {
     if (y < 0 || y >= WORLD_HEIGHT) return false;
     const chunk = this.chunkAt(worldToChunk(x), worldToChunk(y), worldToChunk(z));
     if (!chunk) return false;
     const lx = worldToLocal(x);
     const ly = worldToLocal(y);
     const lz = worldToLocal(z);
-    if (chunk.get(lx, ly, lz) === id) return false;
-    chunk.set(lx, ly, lz, id);
+    if (chunk.get(lx, ly, lz) === id && chunk.getState(lx, ly, lz) === state) return false;
+    chunk.set(lx, ly, lz, id, state);
     return true;
   }
 

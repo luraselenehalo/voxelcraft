@@ -85,7 +85,24 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 ดู `docs/superpowers/specs/2026-07-27-minecraft-parity-roadmap-design.md` — เป้าหมายคือ **Survival เต็มรูปแบบ**
 แบ่งเป็น P0 (MP hardening) → P1 (format prep: `voxels`→Uint16 + `states` lazy) → P2 (วงจรขุด) → P3 (survival
 gamemode + มอนสเตอร์กลางคืน) → P4 (เครื่องมือ) → P5 (รูปทรงใน mesher) → P6 (โลก+บรรยากาศ) → P7 (คราฟต์เต็ม) →
-P8 (แสงเงา + ตั้งค่าแบบ MC). **P0 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+P8 (แสงเงา + ตั้งค่าแบบ MC). **P0–P1 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+
+### P1 — chunk format prep (เสร็จ)
+เปลี่ยน storage ให้รองรับ block state **ก่อน** ที่จะมีโค้ดพึ่งพามันเยอะ (ย้ายทีหลัง = แตะ save + worker + hot path พร้อมกัน)
+- `Chunk.voxels`: `Uint8Array` → **`Uint16Array`** (เพดาน 255 id หายไป — slab/บันได/รั้ว × วัสดุ ทะลุ 256 แน่)
+  ต้นทุน +4KB ต่อ sub-chunk (12→16KB); ที่ render distance 16 = ~104→139MB, มือถือ (rd 6) = ~21MB
+- `Chunk.states`: `Uint8Array | null` — **alloc เมื่อมีบล็อกที่มี state จริงเท่านั้น** terrain ไม่เคยจ่าย
+- `Chunk.set(x,y,z,id,state=0)`, `getState()`; `World.setBlock(...,state=0)`, `World.getState()`
+  (เปลี่ยนเฉพาะ state ก็นับเป็น "เปลี่ยน" → mark dirty ถูกต้อง)
+- worker protocol: `volume` เป็น `Uint16Array`, เพิ่ม `state?: Uint8Array | null` **ส่งเฉพาะตอนจำเป็น**
+  (`ChunkManager.needsStateVolume` เช็ค 27 chunk รอบ ๆ ด้วย map lookup แทนการอ่าน world เพิ่ม 5832 ครั้ง)
+  → วันนี้ไม่มีบล็อกไหนมี state = ไม่ alloc ไม่ transfer อะไรเพิ่มเลย
+- `buildChunkMesh(volume, sky, block, **state**, tables, atlas, smooth)` — พารามิเตอร์ต่อไว้แล้ว ยังไม่ใช้ (P5 มาใช้)
+- save: `StoredEdits` เพิ่ม `ver` + `s?` (`SAVE_FORMAT = 2`); record เก่าที่ไม่มี `ver` โหลดได้ปกติ
+  (id เก็บเป็น JS number อยู่แล้ว → ขยายเป็น Uint16 ไม่ต้อง migrate), โลกที่ไม่มี state ไม่เขียน `s` เลย
+- **ทดสอบ:** `scripts/p1-format.ts` (33 checks, ไม่ต้องมี server) — รัน Generator→Chunk→padded volume→Mesher จริง
+  จุดสำคัญ: บล็อกตัน 16³ ต้อง mesh ออกมา **1536 quads เป๊ะ** และเหลือ **1024** เมื่อเพื่อนบ้านบน-ล่างตัน
+  (format พังแบบเงียบ ๆ จะได้ mesh ว่างหรือหน้าหาย — ตัวเลขนี้จับได้)
 
 ## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
 สถานะ: **M0–M8 เสร็จ** + **M9 Pass 1 (bugfix + combat feel) + Pass 2 (economy/shop) + Pass 3 (opt-in questions + ghost fix) + Pass 4 (mid-wave questions + AI + HUD rework) + P0 (security hardening) เสร็จ**

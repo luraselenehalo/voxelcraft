@@ -305,7 +305,7 @@ export class ChunkManager {
 
   private submitMesh(chunk: Chunk): void {
     const key = chunkKey(chunk.cx, chunk.cy, chunk.cz);
-    const { volume, sky, block } = this.buildPaddedVolumes(chunk);
+    const { volume, sky, block, state } = this.buildPaddedVolumes(chunk);
     this.inFlight.add(key);
     chunk.dirty = false;
     this.pool.mesh(
@@ -315,16 +315,38 @@ export class ChunkManager {
       volume,
       sky,
       block,
+      state,
       this.smoothLighting,
       (result) => this.onMeshResult(chunk.cx, chunk.cy, chunk.cz, result),
     );
   }
 
-  /** Fill 18³ block + sky-light + block-light volumes (chunk + 1-block neighbour skirt). */
-  private buildPaddedVolumes(chunk: Chunk): { volume: Uint8Array; sky: Uint8Array; block: Uint8Array } {
-    const volume = new Uint8Array(PADDED_VOLUME);
+  /** Does any chunk overlapping this one's padded region carry per-block state?
+   *  27 map lookups, vs 5832 extra world reads if we sampled state unconditionally. */
+  private needsStateVolume(chunk: Chunk): boolean {
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (this.world.getChunk(chunk.cx + dx, chunk.cy + dy, chunk.cz + dz)?.states) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Fill 18³ block + sky-light + block-light volumes (chunk + 1-block neighbour skirt).
+   *  The state volume is built only when something in range is actually stateful, so
+   *  stateless terrain (i.e. everything today) allocates and transfers nothing extra. */
+  private buildPaddedVolumes(chunk: Chunk): {
+    volume: Uint16Array;
+    sky: Uint8Array;
+    block: Uint8Array;
+    state: Uint8Array | null;
+  } {
+    const volume = new Uint16Array(PADDED_VOLUME);
     const sky = new Uint8Array(PADDED_VOLUME);
     const block = new Uint8Array(PADDED_VOLUME);
+    const state = this.needsStateVolume(chunk) ? new Uint8Array(PADDED_VOLUME) : null;
     const baseX = chunk.cx * CHUNK_SIZE - 1;
     const baseY = chunk.cy * CHUNK_SIZE - 1;
     const baseZ = chunk.cz * CHUNK_SIZE - 1;
@@ -338,11 +360,12 @@ export class ChunkManager {
           volume[i] = this.world.getBlock(wx, wy, wz);
           sky[i] = this.world.getSkyLight(wx, wy, wz);
           block[i] = this.world.getBlockLight(wx, wy, wz);
+          if (state) state[i] = this.world.getState(wx, wy, wz);
           i++;
         }
       }
     }
-    return { volume, sky, block };
+    return { volume, sky, block, state };
   }
 
   private onMeshResult(cx: number, cy: number, cz: number, result: ChunkMeshResult): void {

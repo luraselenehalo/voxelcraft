@@ -48,13 +48,14 @@ export class MesherPool {
     cx: number,
     cy: number,
     cz: number,
-    volume: Uint8Array,
+    volume: Uint16Array,
     sky: Uint8Array,
     block: Uint8Array,
+    state: Uint8Array | null,
     smooth: boolean,
     cb: MeshCallback,
   ): void {
-    const request: MeshRequest = { type: 'mesh', id: this.nextId++, cx, cy, cz, volume, sky, block, smooth };
+    const request: MeshRequest = { type: 'mesh', id: this.nextId++, cx, cy, cz, volume, sky, block, state, smooth };
     this.queue.push({ request, cb });
     this.dispatch();
   }
@@ -65,11 +66,13 @@ export class MesherPool {
       const job = this.queue.shift()!;
       this.busy[i] = true;
       this.pending.set(job.request.id, job.cb);
-      this.workers[i]!.postMessage(job.request, [
+      const transfer: ArrayBuffer[] = [
         job.request.volume.buffer as ArrayBuffer,
         job.request.sky.buffer as ArrayBuffer,
         job.request.block.buffer as ArrayBuffer,
-      ]);
+      ];
+      if (job.request.state) transfer.push(job.request.state.buffer as ArrayBuffer);
+      this.workers[i]!.postMessage(job.request, transfer);
     }
   }
 

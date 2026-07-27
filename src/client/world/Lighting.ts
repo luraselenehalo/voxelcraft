@@ -132,7 +132,7 @@ export class Lighting {
     const op = this.tables.opaque;
     const em = this.tables.emission;
 
-    const vox: Array<Uint8Array | null> = new Array(COLUMN_CHUNKS);
+    const vox: Array<Uint16Array | null> = new Array(COLUMN_CHUNKS);
     const skyA: Array<Uint8Array | null> = new Array(COLUMN_CHUNKS);
     const blkA: Array<Uint8Array | null> = new Array(COLUMN_CHUNKS);
     for (let cy = 0; cy < COLUMN_CHUNKS; cy++) {

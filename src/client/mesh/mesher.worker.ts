@@ -30,6 +30,7 @@ ctx.onmessage = (e: MessageEvent<ToWorker>) => {
     msg.volume,
     msg.sky,
     msg.block,
+    msg.state ?? null,
     tables,
     atlas,
     msg.smooth,
