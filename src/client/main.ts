@@ -31,6 +31,10 @@ import { buildHeldItem } from './player/HeldItem';
 import { Mining } from './player/Mining';
 import { Avatar } from './player/Avatar';
 import { EntityManager } from './entities/EntityManager';
+import { ItemDropManager } from './entities/ItemDrops';
+import { DropRenderer } from './entities/DropRenderer';
+import { dropsFor } from '../shared/items';
+import { addItem, createInventory, roomFor } from '../shared/inventory';
 
 import { Block, BLOCKS, buildBlockTables, isSolid } from './blocks/registry';
 import { Hotbar } from './ui/Hotbar';
@@ -102,6 +106,12 @@ async function main(): Promise<void> {
   const entities = new EntityManager(engine.scene, world, generator, chunks);
   const candleLights = new CandleLights(engine.scene, world);
   const particles = new Particles(engine.scene, world, atlas);
+  // ground items (single-player survival). The simulation is pure; the renderer batches
+  // every drop of one type into a single instanced draw call.
+  const itemDrops = new ItemDropManager(world);
+  const dropRenderer = new DropRenderer(engine.scene, atlas);
+  /** Survival slots. The UI that shows these lands in the next pass. */
+  const survivalInv = createInventory();
   const avatar = new Avatar(engine.scene); // third-person body
 
   // --- pick a dry spawn near origin and pre-generate around it ---
@@ -638,6 +648,8 @@ async function main(): Promise<void> {
     mining.stop(); // abandon any single-player dig in progress
     settingsScreen.setModeLocked(true); // co-op rules are the server's, not a local setting
     entities.clear(); // drop single-player mobs
+    itemDrops.clear(); // …and any single-player ground items (co-op has its own crates)
+    dropRenderer.clear();
 
     const coopEvent = (kind: string, data: unknown): void => {
       const d = (data ?? {}) as { wave?: number; by?: string; item?: string; id?: string; kx?: number; kz?: number };
@@ -926,7 +938,7 @@ async function main(): Promise<void> {
   /** Single-player survival? (co-op has its own server-authoritative rules.) */
   const survivalLocal = (): boolean => !net && save.getSettings().gamemode === 'survival';
 
-  /** Destroy a block in single-player. The one funnel: world → save → re-mesh → FX. */
+  /** Destroy a block in single-player. The one funnel: world → save → re-mesh → FX → drops. */
   const completeBreak = (x: number, y: number, z: number, id: number): void => {
     if (id === Block.Air || id === Block.Bedrock) return;
     if (!world.setBlock(x, y, z, Block.Air)) return;
@@ -935,6 +947,12 @@ async function main(): Promise<void> {
     chunks.notifyEdit(x, y, z, id, Block.Air);
     particles.burst(x, y, z, id);
     audio.break();
+    // creative destroys blocks outright; only survival leaves something to pick up
+    if (survivalLocal()) {
+      for (const stack of dropsFor(id as Block)) {
+        itemDrops.spawn(x + 0.5, y + 0.25, z + 0.5, { ...stack });
+      }
+    }
   };
 
   // Hold-to-break. Single-player only — co-op breaking is an intent sent to the server,
@@ -1308,6 +1326,26 @@ async function main(): Promise<void> {
     } else {
       entities.update(dt, player.position);
       candleLights.update(dt, player.position);
+      // ground items: simulate, then hand whatever the player walks over to the inventory.
+      // `collect` returns how many were ACCEPTED — a full inventory leaves the remainder
+      // on the floor instead of eating it.
+      itemDrops.update(dt, player.position.x, player.position.y, player.position.z, (stack) => {
+        const room = roomFor(survivalInv, stack.item);
+        if (room <= 0) return 0;
+        const want = Math.min(room, stack.count);
+        const leftover = addItem(survivalInv, stack.item, want);
+        const taken = want - leftover;
+        if (taken > 0) audio.place(); // MC uses a pop; the place blip is the closest we have
+        return taken;
+      });
+      // same inputs the terrain shader uses, so a dropped item matches the block it sits on
+      dropRenderer.sync(
+        itemDrops,
+        world,
+        chunks.terrainUniforms.uSkyColor.value,
+        chunks.terrainUniforms.uMinLight.value,
+        performance.now() / 1000,
+      );
     }
     particles.update(dt);
 
