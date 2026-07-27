@@ -8,6 +8,13 @@ export const SEA_LEVEL = 46;
 const SNOW_LEVEL = 88;
 const BEACH_BAND = 2;
 const TREE_DENSITY = 0.016;
+// Coal comes in VEINS, not speckles. One potential vein centre per COAL_LATTICE³ cube,
+// grown into a small blob — a flat per-cell probability produced ~260 isolated ore cells
+// per column (over a thousand torches), which is both wrong-looking and absurdly generous.
+const COAL_LATTICE = 6;
+const COAL_VEIN_CHANCE = 0.09;
+const COAL_VEIN_RADIUS = 1.45;
+const COAL_MAX_Y = 78;
 const LEAF_RADIUS = 2;
 
 /** Deterministic 32-bit PRNG so a given seed always rebuilds the same world. */
@@ -35,8 +42,12 @@ export class Generator {
   /** when true, generateColumn produces the bounded co-op arena (M2) instead of terrain */
   private arena = false;
 
+  /** seed mixed into the ore hash so two worlds don't share a coal layout */
+  private readonly seedHash: number;
+
   constructor(readonly seed: number) {
     this.noise = createNoise2D(mulberry32(seed));
+    this.seedHash = Math.imul(seed | 0, 0x9e3779b1) | 0;
   }
 
   /** Switch between infinite terrain (single-player) and the fixed arena (co-op). */
@@ -125,7 +136,8 @@ export class Generator {
           if (wy === 0) {
             id = Block.Bedrock;
           } else if (wy <= h - 4) {
-            id = Block.Stone;
+            // coal seams in stone — the only survival source of torches until crafting
+            id = this.isCoalSeam(wx, wy, wz) ? Block.CoalOre : Block.Stone;
           } else if (wy < h) {
             id = beach ? Block.Sand : Block.Dirt;
           } else {
@@ -207,6 +219,36 @@ export class Generator {
     }
 
     return chunks;
+  }
+
+  /**
+   * Deterministic pseudo-random coal placement: a cheap 3-D hash, so a column always
+   * generates the same ore whether it is visited from the north or the south, with no
+   * extra noise instance to seed.
+   */
+  private isCoalSeam(wx: number, wy: number, wz: number): boolean {
+    if (wy < 2 || wy > COAL_MAX_Y) return false;
+    // which lattice cube is this block in, and does that cube hold a vein?
+    const lx = Math.floor(wx / COAL_LATTICE);
+    const ly = Math.floor(wy / COAL_LATTICE);
+    const lz = Math.floor(wz / COAL_LATTICE);
+    if (this.hash01(lx, ly, lz, 0) >= COAL_VEIN_CHANCE) return false;
+    // the vein centre sits somewhere inside the cube, so veins are not grid-aligned
+    const cx = lx * COAL_LATTICE + this.hash01(lx, ly, lz, 1) * COAL_LATTICE;
+    const cy = ly * COAL_LATTICE + this.hash01(lx, ly, lz, 2) * COAL_LATTICE;
+    const cz = lz * COAL_LATTICE + this.hash01(lx, ly, lz, 3) * COAL_LATTICE;
+    const dx = wx + 0.5 - cx;
+    const dy = wy + 0.5 - cy;
+    const dz = wz + 0.5 - cz;
+    return dx * dx + dy * dy + dz * dz <= COAL_VEIN_RADIUS * COAL_VEIN_RADIUS;
+  }
+
+  /** Deterministic hash → [0,1). `salt` gives several independent values per lattice cell. */
+  private hash01(a: number, b: number, c: number, salt: number): number {
+    let n = (a * 73856093) ^ (b * 19349663) ^ (c * 83492791) ^ (salt * 2654435761) ^ this.seedHash;
+    n = Math.imul(n ^ (n >>> 13), 0x85ebca6b);
+    n = Math.imul(n ^ (n >>> 16), 0xc2b2ae35);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
   }
 
   /** Build the 8 sub-chunks of a column from the deterministic arena geometry. */

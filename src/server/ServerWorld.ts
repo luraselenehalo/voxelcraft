@@ -3,7 +3,8 @@
 // break/place and produces the blockSet broadcasts. Pure Node — NO Three.js / DOM.
 
 import { arenaBlockAt, inArena, placeableInArena, isProtectedArenaBlock, ARENA_TOP } from '../shared/arena';
-import { Block } from '../shared/registry';
+import { Block, isSolid } from '../shared/registry';
+import { needsSupport } from '../shared/lightRules';
 
 export interface BlockSet {
   x: number;
@@ -67,6 +68,9 @@ export class ServerWorld {
     if (!isCell(x, y, z)) return null;
     if (!inArena(x, z) || y < 1 || y >= ARENA_TOP) return null;
     if (!placeableInArena(id)) return null;
+    // torches/plants can't hang in mid-air. Enforced HERE rather than only client-side so
+    // the co-op host (which is creative and bypasses the client check) obeys it too.
+    if (needsSupport(id) && !isSolid(this.blockAt(x, y - 1, z))) return null;
     if (this.blockAt(x, y, z) !== Block.Air) return null; // only into empty space
     this.setEdit(x, y, z, id);
     this.placed.add(this.key(x, y, z)); // remember a player put this here

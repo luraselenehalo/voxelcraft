@@ -6,7 +6,7 @@
 //
 // Run: npx tsx scripts/p2-model.ts   (no server, no browser)
 
-import { Block, hardnessOf, HARDNESS } from '../src/shared/registry';
+import { Block, BLOCKS, hardnessOf, HARDNESS } from '../src/shared/registry';
 import { BLOCK_CRACK_STAGES } from '../src/shared/gameRules';
 import { breakTimeSeconds, crackStageFor, isUnbreakable } from '../src/shared/mining';
 import { Mining } from '../src/client/player/Mining';
@@ -60,7 +60,9 @@ function main(): void {
   check(breakTimeSeconds(Block.Stone, 8) < breakTimeSeconds(Block.Stone), 'a faster tool mines faster');
   // every block must have a considered hardness (the Record type enforces presence)
   const blocks = Object.keys(HARDNESS).map(Number);
-  check(blocks.length === 28, `all ${blocks.length} blocks have a hardness value`);
+  // tied to the registry, not a magic number: adding a block must not fail this test,
+  // it must fail to COMPILE if the new block has no considered hardness
+  check(blocks.length === Object.keys(BLOCKS).length, `all ${blocks.length} blocks have a hardness value`);
   check(blocks.every((b) => hardnessOf(b) >= 0 || b === Block.Bedrock), 'only bedrock is negative');
 
   // ── 2) crack stages ──

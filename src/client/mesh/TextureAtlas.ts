@@ -243,21 +243,41 @@ export function buildAtlas(): AtlasResult {
     const petals: number[][] = [[6, 4], [7, 4], [8, 4], [6, 5], [7, 5], [8, 5], [7, 3], [5, 5], [9, 5]];
     for (const [x, y] of petals) px(ox, oy, x, y, 226, 200, 60, 1);
   }
-  // 28 candle — wax stick + flame (transparent background)
+  // 28 torch — wooden stick + burning head (transparent background)
   {
-    const [ox, oy] = tileOrigin(Tile.Candle);
-    for (let y = 7; y < TILE_PX; y++) {
-      for (let x = 6; x <= 9; x++) {
-        const shade = x === 6 ? -18 : x === 9 ? 12 : 0;
-        px(ox, oy, x, y, 236 + shade, 226 + shade, 196 + shade, 1);
+    const [ox, oy] = tileOrigin(Tile.Torch);
+    // stick: darker wood than the old wax candle, so it reads as a torch at a glance
+    for (let y = 6; y < TILE_PX; y++) {
+      for (let x = 7; x <= 8; x++) {
+        const shade = x === 7 ? -16 : 10;
+        px(ox, oy, x, y, 138 + shade, 96 + shade, 54 + shade, 1);
       }
     }
-    px(ox, oy, 7, 6, 60, 50, 40, 1); // wick
-    px(ox, oy, 8, 6, 60, 50, 40, 1);
-    const flame: number[][] = [[7, 5], [8, 5], [7, 4], [8, 4], [7, 3]];
-    for (const [x, y] of flame) px(ox, oy, x, y, 255, 196, 70, 1);
-    px(ox, oy, 7, 2, 255, 240, 160, 1);
-    px(ox, oy, 8, 3, 255, 120, 40, 1);
+    // charred head
+    px(ox, oy, 7, 5, 52, 42, 34, 1);
+    px(ox, oy, 8, 5, 52, 42, 34, 1);
+    // flame
+    const flame: number[][] = [[7, 4], [8, 4], [7, 3], [8, 3]];
+    for (const [x, y] of flame) px(ox, oy, x, y, 255, 176, 56, 1);
+    px(ox, oy, 7, 2, 255, 232, 150, 1);
+    px(ox, oy, 8, 2, 255, 210, 110, 1);
+  }
+  // 29 coal ore — stone with black nuggets
+  {
+    const [ox, oy] = tileOrigin(Tile.CoalOre);
+    const r = rng(9182);
+    for (let y = 0; y < TILE_PX; y++) {
+      for (let x = 0; x < TILE_PX; x++) {
+        const n = 118 + Math.floor(r() * 26);
+        px(ox, oy, x, y, n, n, n + 2, 1);
+      }
+    }
+    // a few dark clumps, deterministic so every coal block looks the same
+    const clumps: number[][] = [[3, 4], [4, 4], [3, 5], [9, 3], [10, 3], [10, 4], [5, 10], [6, 10], [6, 11], [11, 9], [12, 9], [11, 10]];
+    for (const [x, y] of clumps) {
+      const n = 26 + Math.floor(r() * 16);
+      px(ox, oy, x, y, n, n, n + 3, 1);
+    }
   }
 
   const texture = new THREE.CanvasTexture(canvas);

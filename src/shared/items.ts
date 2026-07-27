@@ -68,6 +68,10 @@ export function dropsFor(block: Block): ItemStack[] {
       return [{ item: itemForBlock(Block.Dirt), count: 1 }];
     case Block.Leaves:
       return [];
+    // Until crafting exists (P7), coal IS the torch supply — mining a seam is what makes
+    // an area lightable, which is what makes it safe once hostiles spawn in the dark.
+    case Block.CoalOre:
+      return [{ item: itemForBlock(Block.Torch), count: 2 }];
     default:
       return [{ item: itemForBlock(block), count: 1 }];
   }

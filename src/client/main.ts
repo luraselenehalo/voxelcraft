@@ -36,6 +36,7 @@ import { DropRenderer } from './entities/DropRenderer';
 import { dropsFor } from '../shared/items';
 import { addItem, consumeSelected, deserializeInventory, roomFor, serializeInventory, takeFromSlot } from '../shared/inventory';
 import { blockForItem, itemIdByName, itemName, type ItemStack } from '../shared/items';
+import { lightLevelText, needsSupport } from '../shared/lightRules';
 import { SurvivalInventory } from './ui/SurvivalInventory';
 import { HealthHUD } from './ui/HealthHUD';
 import { DeathScreen } from './ui/DeathScreen';
@@ -558,7 +559,9 @@ async function main(): Promise<void> {
           const maybeCount = Number(args[args.length - 1]);
           const hasCount = args.length > 1 && Number.isFinite(maybeCount);
           const wanted = hasCount ? Math.max(1, Math.min(640, Math.floor(maybeCount))) : 1;
-          const item = itemIdByName((hasCount ? args.slice(0, -1) : args).join(' '));
+          const rawName = (hasCount ? args.slice(0, -1) : args).join(' ');
+          // the candle was renamed to torch in P3; keep the old name working
+          const item = itemIdByName(rawName.toLowerCase() === 'candle' ? 'torch' : rawName);
           if (item === null) {
             chat.addMessage(`No such item: "${args.join(' ')}"`);
             break;
@@ -1085,6 +1088,9 @@ async function main(): Promise<void> {
         itemDrops.spawn(x + 0.5, y + 0.25, z + 0.5, { ...stack });
       }
     }
+    // one-step cascade: anything that needed this block as support pops off too
+    const above = world.getBlock(x, y + 1, z);
+    if (needsSupport(above)) completeBreak(x, y + 1, z, above);
   };
 
   // Hold-to-break. Single-player only — co-op breaking is an intent sent to the server,
@@ -1190,6 +1196,9 @@ async function main(): Promise<void> {
     const block = survival ? blockForItem(held?.item ?? 0) : hotbar.selected;
     if (block === null || block === Block.Air) return; // empty hand
     if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
+    // torches and plants cannot hang in mid-air (a floating torch would light a cave
+    // from across the room); Minecraft requires something solid underneath
+    if (needsSupport(block) && !isSolid(world.getBlock(x, y - 1, z))) return;
     const prev = world.getBlock(x, y, z);
     if (!world.setBlock(x, y, z, block)) return;
     if (survival) {
@@ -1633,6 +1642,10 @@ async function main(): Promise<void> {
       hit: currentHit,
       timeOfDay,
       selectedName: hotbar.selectedName,
+      // survival only: shows whether the cell you are standing in can spawn monsters
+      light: survivalLocal()
+        ? lightLevelText(world, Math.floor(player.position.x), Math.floor(player.position.y), Math.floor(player.position.z), timeOfDay)
+        : undefined,
     });
   });
 }

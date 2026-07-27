@@ -63,6 +63,11 @@ class CellQueue {
   }
 }
 
+/** Cell visits a single block edit may spend before the rest is deferred to the
+ *  per-frame budget in ChunkManager.update. Big enough that a torch in a corridor
+ *  finishes immediately; small enough that one in the open never stalls a frame. */
+const EDIT_LIGHT_BUDGET = 2000;
+
 /**
  * Minecraft-style baked voxel lighting: a sky-light channel (daylight reaching a
  * cell) and a block-light channel (torches / glowstone / candles). Both are
@@ -254,8 +259,13 @@ export class Lighting {
       this.pushNeighbours(this.skyQ, x, y, z);
     }
 
-    // edits should settle this frame
-    this.process(Infinity);
+    // Settle what we can THIS frame, then let ChunkManager's per-frame budget finish the
+    // tail. `process(Infinity)` was fine when the only light sources were placed one at a
+    // time in the open, but a light-14 torch is on the order of 10^4 cell visits of BFS,
+    // and hold-to-place puts one down every 0.2 s — which turned a click into a visible
+    // hitch. The remaining queue is drained by the existing budgeted pass, so the result
+    // is identical a frame or two later.
+    this.process(EDIT_LIGHT_BUDGET);
   }
 
   private pushNeighbours(q: CellQueue, x: number, y: number, z: number): void {

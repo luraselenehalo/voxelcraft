@@ -39,7 +39,7 @@ export class CandleLights {
     for (let dy = -SCAN_RADIUS; dy <= SCAN_RADIUS; dy++) {
       for (let dz = -SCAN_RADIUS; dz <= SCAN_RADIUS; dz++) {
         for (let dx = -SCAN_RADIUS; dx <= SCAN_RADIUS; dx++) {
-          if (this.world.getBlock(px + dx, py + dy, pz + dz) === Block.Candle) {
+          if (this.world.getBlock(px + dx, py + dy, pz + dz) === Block.Torch) {
             found.push({ x: px + dx, y: py + dy, z: pz + dz, d: dx * dx + dy * dy + dz * dz });
           }
         }

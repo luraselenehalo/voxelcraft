@@ -12,6 +12,8 @@ export interface DebugInfo {
   hit: RayHit | null;
   timeOfDay: number; // 0..1
   selectedName: string;
+  /** baked light at the player's feet — survival only (spawn safety readout) */
+  light?: string;
 }
 
 /** Top-left overlay: FPS, position, chunk counts, looking-at block. (PLAN Phase 0/7) */
@@ -58,6 +60,8 @@ export class DebugHUD {
       `looking at  ${look}\n` +
       `time  ${this.clockString(info.timeOfDay)}\n` +
       `mode  ${p.flying ? 'fly' : 'walk'}   ( F )\n` +
-      `holding  ${info.selectedName}`;
+      `holding  ${info.selectedName}` +
+      (info.light ? `
+light  ${info.light}` : '');
   }
 }

@@ -34,8 +34,13 @@ export enum Block {
   Poppy = 25,
   Dandelion = 26,
   // light source
-  Candle = 27,
+  Torch = 27,
+  // ore
+  CoalOre = 28,
 }
+
+// NOTE: the torch keeps block id 27 (it was the candle). That is what makes saved worlds
+// keep their light sources — no migration needed, they just got a block brighter.
 
 // Atlas tile indices (must match the draw order in TextureAtlas.ts).
 export const Tile = {
@@ -67,7 +72,8 @@ export const Tile = {
   TallGrass: 25,
   Poppy: 26,
   Dandelion: 27,
-  Candle: 28,
+  Torch: 28,
+  CoalOre: 29,
 } as const;
 
 export type RenderType = 'cube' | 'cross';
@@ -129,7 +135,8 @@ export const HARDNESS: Record<Block, number> = {
   [Block.TallGrass]: 0,
   [Block.Poppy]: 0,
   [Block.Dandelion]: 0,
-  [Block.Candle]: 0.1,
+  [Block.Torch]: 0, // Minecraft torches break instantly
+  [Block.CoalOre]: 3,
 };
 
 export function hardnessOf(id: number): number {
@@ -233,20 +240,35 @@ export const BLOCKS: Record<Block, BlockType> = {
     transparent: true,
     renderType: 'cross',
   },
-  [Block.Candle]: {
-    id: Block.Candle,
-    name: 'Candle',
-    textures: uniform(Tile.Candle),
+  [Block.Torch]: {
+    id: Block.Torch,
+    name: 'Torch',
+    textures: uniform(Tile.Torch),
     solid: false,
     transparent: true,
     renderType: 'cross',
     emissive: true,
-    light: 13,
+    light: 14, // Minecraft's torch level; SAFE_LIGHT (8) is 6 cells away
+  },
+  [Block.CoalOre]: {
+    id: Block.CoalOre,
+    name: 'Coal Ore',
+    textures: uniform(Tile.CoalOre),
+    solid: true,
+    transparent: false,
   },
 };
 
-/** Highest block id, used to size the worker lookup tables. */
-export const MAX_BLOCK_ID = Block.Candle;
+/**
+ * Highest block id, used to size the worker lookup tables. COMPUTED, never hand-written:
+ * a hard-coded value silently under-sizes every table in buildBlockTables when a block is
+ * added — no type error, just a new block that renders as air in the worker.
+ */
+export const MAX_BLOCK_ID = Math.max(
+  ...Object.keys(BLOCKS)
+    .map(Number)
+    .filter((n) => Number.isFinite(n)),
+);
 
 export function isSolid(id: number): boolean {
   return BLOCKS[id as Block]?.solid ?? false;
