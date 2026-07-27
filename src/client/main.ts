@@ -34,7 +34,9 @@ import { EntityManager } from './entities/EntityManager';
 import { ItemDropManager } from './entities/ItemDrops';
 import { DropRenderer } from './entities/DropRenderer';
 import { dropsFor } from '../shared/items';
-import { addItem, createInventory, roomFor } from '../shared/inventory';
+import { addItem, consumeSelected, deserializeInventory, roomFor, serializeInventory, takeFromSlot } from '../shared/inventory';
+import { blockForItem, itemIdByName, itemName, type ItemStack } from '../shared/items';
+import { SurvivalInventory } from './ui/SurvivalInventory';
 
 import { Block, BLOCKS, buildBlockTables, isSolid } from './blocks/registry';
 import { Hotbar } from './ui/Hotbar';
@@ -110,8 +112,8 @@ async function main(): Promise<void> {
   // every drop of one type into a single instanced draw call.
   const itemDrops = new ItemDropManager(world);
   const dropRenderer = new DropRenderer(engine.scene, atlas);
-  /** Survival slots. The UI that shows these lands in the next pass. */
-  const survivalInv = createInventory();
+  /** Survival slots (9 hotbar + 27 main), restored from the last session. */
+  const survivalInv = deserializeInventory(save.getStoredInventory());
   const avatar = new Avatar(engine.scene); // third-person body
 
   // --- pick a dry spawn near origin and pre-generate around it ---
@@ -261,6 +263,7 @@ async function main(): Promise<void> {
     hideAllPanels();
     screen = 'playing';
     panel = 'none';
+    applyModeUi(save.getSettings().gamemode); // survival restores its stacks + counts
     hud.setVisible(true);
     input.requestLock();
     audio.resume();
@@ -328,12 +331,15 @@ async function main(): Promise<void> {
   const toggleInventory = (): void => {
     if (screen !== 'playing') return;
     if (net && net.role !== 'host') return; // survival players use the item strip; the host gets the creative inventory
+    // survival has real stacks, so E opens the 36-slot screen rather than the block palette
+    const screenToOpen = survivalLocal() ? survivalInventory : inventory;
     if (panel === 'inventory') {
       inventory.setOpen(false);
+      survivalInventory.setOpen(false);
       panel = 'none';
       input.requestLock();
     } else if (panel === 'none') {
-      inventory.setOpen(true);
+      screenToOpen.setOpen(true);
       panel = 'inventory';
       document.exitPointerLock();
     }
@@ -401,6 +407,29 @@ async function main(): Promise<void> {
   );
   const inventory = new Inventory(app, atlas, hotbar, PLACEABLE);
 
+  // ── survival inventory (9 hotbar + 27 main) ─────────────────────────────────────────
+  const persistInventory = (): void => save.saveInventory(serializeInventory(survivalInv));
+  /** Mirror the survival slots onto the bottom bar, counts and all. */
+  const syncSurvivalHotbar = (): void => {
+    for (let i = 0; i < 9; i++) {
+      const s = survivalInv.slots[i];
+      const block = s ? blockForItem(s.item) : null;
+      hotbar.setStack(i, block ?? Block.Air, s?.count ?? 0);
+    }
+  };
+  /** Throw a stack into the world in front of the player's eyes. */
+  const dropStack = (stack: ItemStack): void => {
+    if (stack.count <= 0) return;
+    itemDrops.spawn(eye.x + dir.x * 0.6, eye.y - 0.2, eye.z + dir.z * 0.6, { ...stack }, { x: dir.x, y: dir.y * 0.4, z: dir.z });
+  };
+  const survivalInventory = new SurvivalInventory(app, atlas, survivalInv, {
+    onChange: () => {
+      syncSurvivalHotbar();
+      persistInventory();
+    },
+    onDrop: dropStack,
+  });
+
   // --- chat + creative commands ---
   const blockByName = new Map<string, Block>();
   for (const id of PLACEABLE) blockByName.set(BLOCKS[id].name.toLowerCase(), id);
@@ -448,6 +477,25 @@ async function main(): Promise<void> {
         break;
       }
       case 'give': {
+        // survival: /give <item> [count] adds real stacks. creative: put it in the hand.
+        if (survivalLocal()) {
+          const maybeCount = Number(args[args.length - 1]);
+          const hasCount = args.length > 1 && Number.isFinite(maybeCount);
+          const wanted = hasCount ? Math.max(1, Math.min(640, Math.floor(maybeCount))) : 1;
+          const item = itemIdByName((hasCount ? args.slice(0, -1) : args).join(' '));
+          if (item === null) {
+            chat.addMessage(`No such item: "${args.join(' ')}"`);
+            break;
+          }
+          const left = addItem(survivalInv, item, wanted);
+          syncSurvivalHotbar();
+          persistInventory();
+          if (panel === 'inventory') survivalInventory.refresh();
+          chat.addMessage(
+            left > 0 ? `Gave ${wanted - left} ${itemName(item)} — inventory full, ${left} lost` : `Gave ${wanted} ${itemName(item)}`,
+          );
+          break;
+        }
         const name = args.join(' ').toLowerCase();
         const block = blockByName.get(name);
         if (block !== undefined) {
@@ -636,7 +684,13 @@ async function main(): Promise<void> {
   // hotbar is wired in section H via this same entry point).
   const selectSlot = (i: number): void => {
     if (net && net.role !== 'host') survivalHotbar.select(i);
-    else hotbar.setIndex(i);
+    else {
+      hotbar.setIndex(i);
+      if (survivalLocal()) {
+        survivalInv.selected = i; // the survival hand follows the same index
+        persistInventory();
+      }
+    }
   };
 
   // Enter the co-op arena once the host starts (handed a live connection by MultiplayerFlow).
@@ -977,9 +1031,29 @@ async function main(): Promise<void> {
   const setGamemode = (mode: 'creative' | 'survival'): void => {
     changeSettings({ gamemode: mode });
     mining.stop(); // a half-dug block must not carry across a mode change
+    applyModeUi(mode);
     if (mode === 'survival') {
       player.flying = false; // flight is creative-only
       player.velocity.set(0, 0, 0);
+    }
+  };
+
+  /** Point the bottom bar at whichever inventory the current mode owns. */
+  const applyModeUi = (mode: 'creative' | 'survival'): void => {
+    if (net) return; // co-op drives its own hotbar
+    hotbar.setShowCounts(mode === 'survival');
+    if (mode === 'survival') {
+      hotbar.setIndex(survivalInv.selected);
+      syncSurvivalHotbar();
+    } else {
+      // restore the creative palette from settings (survival contents were never saved to it)
+      const palette = save.getSettings().hotbar as Block[];
+      for (let i = 0; i < 9; i++) hotbar.setStack(i, palette[i] ?? Block.Air, 0);
+    }
+    if (panel === 'inventory') {
+      inventory.setOpen(false);
+      survivalInventory.setOpen(false);
+      panel = 'none';
     }
   };
 
@@ -1030,15 +1104,23 @@ async function main(): Promise<void> {
       audio.place();
       return;
     }
-    const block = hotbar.selected;
+    // survival places what is actually in the selected slot, and consumes it
+    const survival = survivalLocal();
+    const held = survival ? survivalInv.slots[survivalInv.selected] : null;
+    const block = survival ? blockForItem(held?.item ?? 0) : hotbar.selected;
+    if (block === null || block === Block.Air) return; // empty hand
     if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
     const prev = world.getBlock(x, y, z);
-    if (world.setBlock(x, y, z, block)) {
-      save.recordEdit(x, y, z, block);
-      chunks.markDirty(world.affectedChunks(x, y, z));
-      chunks.notifyEdit(x, y, z, prev, block);
-      audio.place();
+    if (!world.setBlock(x, y, z, block)) return;
+    if (survival) {
+      consumeSelected(survivalInv);
+      syncSurvivalHotbar();
+      persistInventory();
     }
+    save.recordEdit(x, y, z, block);
+    chunks.markDirty(world.affectedChunks(x, y, z));
+    chunks.notifyEdit(x, y, z, prev, block);
+    audio.place();
   };
 
   // ---------------- input wiring ----------------
@@ -1073,7 +1155,10 @@ async function main(): Promise<void> {
     // survival: the wheel cycles the 3 hotbar slots (their hand is a weapon/block, not a
     // block palette). Host / single-player keep the creative hotbar scroll.
     if (net && net.role !== 'host') survivalHotbar.cycle(d);
-    else hotbar.cycle(d);
+    else {
+      hotbar.cycle(d);
+      if (survivalLocal()) survivalInv.selected = hotbar.activeIndex;
+    }
   };
 
   input.onKeyDown = (code) => {
@@ -1138,6 +1223,16 @@ async function main(): Promise<void> {
       }
     } else if (code === 'KeyQ') {
       if (net) net.sendUseItem('potion');
+      else if (survivalLocal()) {
+        // Minecraft: Q throws one, Ctrl+Q the whole stack
+        const whole = input.isDown('ControlLeft') || input.isDown('ControlRight');
+        const out = takeFromSlot(survivalInv, survivalInv.selected, whole ? 64 : 1);
+        if (out) {
+          dropStack(out);
+          syncSurvivalHotbar();
+          persistInventory();
+        }
+      }
     } else if (code === 'KeyR') {
       if (net) net.sendUseItem('repairKit');
     } else if (code === 'KeyG') {
@@ -1335,7 +1430,12 @@ async function main(): Promise<void> {
         const want = Math.min(room, stack.count);
         const leftover = addItem(survivalInv, stack.item, want);
         const taken = want - leftover;
-        if (taken > 0) audio.place(); // MC uses a pop; the place blip is the closest we have
+        if (taken > 0) {
+          audio.place(); // MC uses a pop; the place blip is the closest we have
+          syncSurvivalHotbar();
+          persistInventory();
+          if (panel === 'inventory') survivalInventory.refresh();
+        }
         return taken;
       });
       // same inputs the terrain shader uses, so a dropped item matches the block it sits on

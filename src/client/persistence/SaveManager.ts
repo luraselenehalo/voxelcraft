@@ -37,6 +37,8 @@ export class SaveManager {
   private settings: Settings = mergeSettings(null);
   /** true when no settings were stored yet (lets us auto-pick a device preset once) */
   private firstRun = true;
+  /** raw survival inventory record from IndexedDB (validated by the inventory module) */
+  private storedInventory: unknown = undefined;
   /** chunkKey → (local index → block id packed with its state: id | state<<16) */
   private readonly edits = new Map<ChunkKey, Map<number, number>>();
   private readonly dirty = new Set<ChunkKey>();
@@ -62,6 +64,7 @@ export class SaveManager {
       const storedSettings = (await this.db.get(STORE_META, 'settings')) as Partial<Settings> | undefined;
       this.firstRun = storedSettings === undefined;
       this.settings = mergeSettings(storedSettings);
+      this.storedInventory = await this.db.get(STORE_META, 'inventory');
 
       const keys = (await this.db.getAllKeys(STORE_EDITS)) as ChunkKey[];
       const values = (await this.db.getAll(STORE_EDITS)) as StoredEdits[];
@@ -89,6 +92,17 @@ export class SaveManager {
 
   getSeed(): number {
     return this.seed;
+  }
+
+  /** The survival inventory as stored (raw — the caller deserialises it defensively). */
+  getStoredInventory(): unknown {
+    return this.storedInventory;
+  }
+
+  /** Persist the survival inventory (fire-and-forget, like settings). */
+  saveInventory(data: unknown): void {
+    this.storedInventory = data;
+    if (this.db) void this.db.put(STORE_META, data, 'inventory');
   }
 
   getSettings(): Settings {
@@ -179,6 +193,7 @@ export class SaveManager {
   async reset(): Promise<void> {
     this.edits.clear();
     this.dirty.clear();
+    this.storedInventory = undefined; // a new world starts empty-handed
     if (!this.db) return;
     await this.db.clear(STORE_EDITS);
     await this.db.clear(STORE_META);

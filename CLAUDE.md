@@ -85,7 +85,36 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 ดู `docs/superpowers/specs/2026-07-27-minecraft-parity-roadmap-design.md` — เป้าหมายคือ **Survival เต็มรูปแบบ**
 แบ่งเป็น P0 (MP hardening) → P1 (format prep: `voxels`→Uint16 + `states` lazy) → P2 (วงจรขุด) → P3 (survival
 gamemode + มอนสเตอร์กลางคืน) → P4 (เครื่องมือ) → P5 (รูปทรงใน mesher) → P6 (โลก+บรรยากาศ) → P7 (คราฟต์เต็ม) →
-P8 (แสงเงา + ตั้งค่าแบบ MC). **P0–P1 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+P8 (แสงเงา + ตั้งค่าแบบ MC). **P0–P2 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+
+### P2 — วงจรขุด (เสร็จ, 3 pass)
+- **โหมด:** `settings.gamemode: 'creative' | 'survival'` (ดีฟอลต์ creative, coerce ใน `mergeSettings`)
+  สลับที่ SettingsScreen หรือ `/gamemode`; **ล็อกตอนอยู่ใน co-op** และ `survivalLocal() = !net && gamemode==='survival'`
+  เป็น predicate เดียวที่ gate ทุกพฤติกรรมใหม่
+- **กดค้างทุบ:** `shared/mining.ts` (สูตร MC) + `HARDNESS: Record<Block,number>` ใน registry (Record บังคับให้บล็อกใหม่
+  ต้องมีค่า) + `client/player/Mining.ts` (state machine: ปล่อยปุ่ม/เปลี่ยนเป้า = รีเซ็ต, hardness 0 แตกทันที,
+  bedrock เฉย, creative ทุบซ้ำทุก 0.25s ไม่มีรอยแตก)
+  - ⚠️ **สูตรต้องคิด tick ตรง ๆ** `ceil(hardness*divisor/speed - 1e-9)` ห้ามใช้ `1/(speed/hardness/divisor)`
+    (ได้ 45.00000000000001 → ceil 46 → ทุกบล็อกช้าไป 0.05 วิเงียบ ๆ)
+  - `Input` มี held-button (`isMouseDown`) — `mouseup` ผูกที่ **window** + release ตอน blur/หลุด pointer lock
+  - `BlockCracks.set` เปลี่ยน texture เฉพาะตอนสเตจเปลี่ยนจริง (การขุดเรียกทุกเฟรมเพื่อ refresh TTL)
+- **ของหล่น:** `client/entities/ItemDrops.ts` (sim บริสุทธิ์ ไม่มี THREE, struct แบน + pool, ใช้ `moveAABB`)
+  + `client/entities/DropRenderer.ts` (**InstancedMesh ต่อชนิดของ** ไม่ใช่ mesh ต่อชิ้น, cap 256)
+  - ⚠️ three r160: `instanceColor` ถึง fragment **ก็ต่อเมื่อมี `USE_COLOR`** (= `vertexColors:true`) และถ้าเปิด
+    `vertexColors` โดยไม่มี `color` attribute บน geometry จะได้ (0,0,0) = **ของดำทั้งหมด** ต้องมีทั้งคู่
+  - ⚠️ `frustumCulled=false` (bounding sphere ของ batch คือกล่องหน่วยที่ origin → เดินห่างแล้วของหายหมด)
+  - ⚠️ ของในคอลัมน์ที่ยังไม่โหลดต้อง **freeze** (`getBlock` คืน air → ร่วงทะลุโลก)
+  - callback เก็บของคืน **จำนวนที่รับได้จริง** ไม่ใช่ boolean → กระเป๋าเกือบเต็มเหลือส่วนที่เหลือบนพื้น
+- **กระเป๋า 9+27:** `shared/inventory.ts` (ตรรกะบริสุทธิ์ทั้งหมด: addItem คืน leftover, clickSlot/rightClickSlot/
+  quickMove, serialize/deserialize ทน save เสีย) + `client/ui/SurvivalInventory.ts` (view+pointer เท่านั้น)
+  - `Hotbar.setStack()` **ไม่ยิง `onChange`** — `onChange` เขียน `settings.hotbar` ซึ่งเป็น**พาเลต creative**
+    ถ้าให้ survival เขียนทับ พาเลตจะโดนล้างทุกครั้งที่เก็บของ
+  - เก็บลง IndexedDB meta key `'inventory'`; creative ใช้ `Inventory.ts` (picker เดิม) ไม่เปลี่ยน
+  - `/give <item> [count]` ใน survival ใส่เป็น stack จริง + รายงาน leftover; Q ทิ้ง 1, Ctrl+Q ทิ้งทั้งกอง
+- **ทดสอบ:** `scripts/p2-model.ts` (80: สูตร/crack/items/inventory ทุก op ว่าไม่สร้าง-ไม่ทำของหาย/mining state machine),
+  `scripts/p2-drops.ts` (19: ตกพื้น/freeze/merge/pickup delay/เก็บได้บางส่วน/cap)
+  UI ตรวจใน browser จริงแล้ว (`/give` → 64+36 split, คลิกซ้าย-ขวา-shift, persistence ข้าม reload, สลับโหมดไป-กลับ
+  ของไม่หาย) — **แต่การเรนเดอร์ของหล่นแบบ instanced ตรวจ headless ไม่ได้ ต้องดูด้วยตา**
 
 ### P1 — chunk format prep (เสร็จ)
 เปลี่ยน storage ให้รองรับ block state **ก่อน** ที่จะมีโค้ดพึ่งพามันเยอะ (ย้ายทีหลัง = แตะ save + worker + hot path พร้อมกัน)

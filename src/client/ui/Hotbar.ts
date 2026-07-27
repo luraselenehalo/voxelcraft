@@ -13,6 +13,7 @@ export class Hotbar {
   private readonly root: HTMLDivElement;
   private readonly slotEls: HTMLDivElement[] = [];
   private readonly icons: HTMLCanvasElement[] = [];
+  private readonly counts: HTMLSpanElement[] = [];
   private readonly slots: Block[];
   private index = 0;
 
@@ -43,6 +44,11 @@ export class Hotbar {
       num.className = 'num';
       num.textContent = String(i + 1);
       slot.appendChild(num);
+
+      const count = document.createElement('span');
+      count.className = 'slot-count';
+      slot.appendChild(count);
+      this.counts.push(count);
 
       // tap / click a slot to select it (mobile parity with the number keys + wheel)
       slot.addEventListener('click', () => this.setIndex(i));
@@ -81,13 +87,35 @@ export class Hotbar {
     this.setIndex((this.index + (dir > 0 ? 1 : -1) + SLOTS) % SLOTS);
   }
 
-  /** Set a slot's block (used by the creative inventory). */
+  /** Set a slot's block (used by the creative inventory). Persists the palette. */
   setSlot(i: number, block: Block): void {
     if (i < 0 || i >= SLOTS) return;
     this.slots[i] = block;
     drawBlockIcon(this.icons[i]!, this.atlas, block);
     if (i === this.index) this.onSelect(block);
     this.onChange?.(this.getSlots());
+  }
+
+  /**
+   * Mirror a survival inventory slot onto the bar: same icon, plus a stack count.
+   *
+   * Deliberately does NOT fire `onChange`. That callback persists `settings.hotbar`, which
+   * is the player's CREATIVE palette — letting survival pickups write to it would quietly
+   * overwrite the creative loadout every time you mined a block.
+   */
+  setStack(i: number, block: Block, count: number): void {
+    if (i < 0 || i >= SLOTS) return;
+    this.slots[i] = block;
+    drawBlockIcon(this.icons[i]!, this.atlas, block);
+    const el = this.counts[i]!;
+    el.textContent = count > 1 ? String(count) : '';
+    if (i === this.index) this.onSelect(block);
+  }
+
+  /** Survival shows stack counts; creative (infinite blocks) does not. */
+  setShowCounts(on: boolean): void {
+    this.root.classList.toggle('show-counts', on);
+    if (!on) for (const c of this.counts) c.textContent = '';
   }
 
   getSlots(): Block[] {
