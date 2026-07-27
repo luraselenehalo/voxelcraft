@@ -39,6 +39,8 @@ export class SaveManager {
   private firstRun = true;
   /** raw survival inventory record from IndexedDB (validated by the inventory module) */
   private storedInventory: unknown = undefined;
+  /** raw survival health record from IndexedDB */
+  private storedHealth: { health?: number; air?: number } | undefined = undefined;
   /** chunkKey → (local index → block id packed with its state: id | state<<16) */
   private readonly edits = new Map<ChunkKey, Map<number, number>>();
   private readonly dirty = new Set<ChunkKey>();
@@ -65,6 +67,7 @@ export class SaveManager {
       this.firstRun = storedSettings === undefined;
       this.settings = mergeSettings(storedSettings);
       this.storedInventory = await this.db.get(STORE_META, 'inventory');
+      this.storedHealth = (await this.db.get(STORE_META, 'health')) as { health?: number; air?: number } | undefined;
 
       const keys = (await this.db.getAllKeys(STORE_EDITS)) as ChunkKey[];
       const values = (await this.db.getAll(STORE_EDITS)) as StoredEdits[];
@@ -103,6 +106,17 @@ export class SaveManager {
   saveInventory(data: unknown): void {
     this.storedInventory = data;
     if (this.db) void this.db.put(STORE_META, data, 'inventory');
+  }
+
+  /** Survival health/air as stored, or undefined for a fresh world. */
+  getStoredHealth(): { health?: number; air?: number } | undefined {
+    return this.storedHealth;
+  }
+
+  /** Written on health-changing events only — never per tick. */
+  saveHealth(data: { health: number; air: number }): void {
+    this.storedHealth = data;
+    if (this.db) void this.db.put(STORE_META, data, 'health');
   }
 
   getSettings(): Settings {
@@ -194,6 +208,7 @@ export class SaveManager {
     this.edits.clear();
     this.dirty.clear();
     this.storedInventory = undefined; // a new world starts empty-handed
+    this.storedHealth = undefined;
     if (!this.db) return;
     await this.db.clear(STORE_EDITS);
     await this.db.clear(STORE_META);

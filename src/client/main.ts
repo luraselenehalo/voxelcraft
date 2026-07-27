@@ -37,6 +37,9 @@ import { dropsFor } from '../shared/items';
 import { addItem, consumeSelected, deserializeInventory, roomFor, serializeInventory, takeFromSlot } from '../shared/inventory';
 import { blockForItem, itemIdByName, itemName, type ItemStack } from '../shared/items';
 import { SurvivalInventory } from './ui/SurvivalInventory';
+import { HealthHUD } from './ui/HealthHUD';
+import { DeathScreen } from './ui/DeathScreen';
+import { Health } from './player/Health';
 
 import { Block, BLOCKS, buildBlockTables, isSolid } from './blocks/registry';
 import { Hotbar } from './ui/Hotbar';
@@ -69,7 +72,7 @@ import { SaveManager } from './persistence/SaveManager';
 const REACH = 6;
 
 type Screen = 'menu' | 'playing';
-type Panel = 'none' | 'pause' | 'settings' | 'skins' | 'inventory';
+type Panel = 'none' | 'pause' | 'settings' | 'skins' | 'inventory' | 'dead';
 
 async function main(): Promise<void> {
   const app = document.getElementById('app') as HTMLElement;
@@ -256,6 +259,7 @@ async function main(): Promise<void> {
     settingsScreen.hide();
     skinScreen.hide();
     inventory.setOpen(false);
+    survivalInventory.setOpen(false);
   };
 
   const enterPlay = (): void => {
@@ -429,6 +433,78 @@ async function main(): Promise<void> {
     },
     onDrop: dropStack,
   });
+
+  // ── survival health (single-player) ──────────────────────────────────────────────────
+  const healthHUD = new HealthHUD(app);
+  const CAUSE_TEXT: Record<string, string> = {
+    fall: 'You hit the ground too hard',
+    drown: 'You drowned',
+    suffocate: 'You suffocated in a wall',
+    void: 'You fell out of the world',
+    mob: 'You were slain',
+    generic: 'You died',
+  };
+  /** The spawn column, with Y taken from the LIVE world so a mined-out spawn still works. */
+  const respawnPos = (): { x: number; y: number; z: number } => {
+    const x = Math.floor(spawn.x);
+    const z = Math.floor(spawn.z);
+    for (let y = WORLD_HEIGHT - 2; y > 0; y--) {
+      if (isSolid(world.getBlock(x, y, z)) && !isSolid(world.getBlock(x, y + 1, z)) && !isSolid(world.getBlock(x, y + 2, z))) {
+        return { x: x + 0.5, y: y + 1, z: z + 0.5 };
+      }
+    }
+    return { x: spawn.x, y: spawn.y, z: spawn.z };
+  };
+  const health = new Health({
+    onHurt: (hits) => {
+      lastDamageCause = hits[hits.length - 1]?.cause ?? 'generic';
+      flashHurt();
+    },
+    onChange: (st) => {
+      healthHUD.set(st.health, st.air);
+      save.saveHealth({ health: st.health, air: st.air });
+    },
+    onDeath: () => {
+      // close the inventory FIRST: a stack on the cursor lives in no slot, so it would be
+      // deleted rather than dropped by the spill below
+      survivalInventory.setOpen(false);
+      const at = player.position;
+      for (let i = 0; i < survivalInv.slots.length; i++) {
+        const s = survivalInv.slots[i];
+        if (!s) continue;
+        itemDrops.spawn(at.x, at.y + 0.5, at.z, { ...s });
+        survivalInv.slots[i] = null;
+      }
+      syncSurvivalHotbar();
+      persistInventory();
+      const cause = lastDamageCause;
+      deathScreen.show(CAUSE_TEXT[cause] ?? CAUSE_TEXT.generic!);
+      panel = 'dead';
+      document.exitPointerLock();
+    },
+  });
+  let lastDamageCause = 'generic';
+  const deathScreen = new DeathScreen(app, {
+    onRespawn: () => {
+      const p = respawnPos();
+      player.position.set(p.x, p.y, p.z);
+      player.velocity.set(0, 0, 0);
+      health.respawn();
+      health.resetFall(); // the teleport must not be booked as a fall
+      deathScreen.hide();
+      panel = 'none';
+      input.requestLock();
+    },
+    onQuit: () => {
+      deathScreen.hide();
+      panel = 'none';
+      backToTitle();
+    },
+  });
+  {
+    const stored = save.getStoredHealth();
+    if (stored) health.load(stored.health ?? 20, stored.air ?? 300);
+  }
 
   // --- chat + creative commands ---
   const blockByName = new Map<string, Block>();
@@ -704,6 +780,8 @@ async function main(): Promise<void> {
     entities.clear(); // drop single-player mobs
     itemDrops.clear(); // …and any single-player ground items (co-op has its own crates)
     dropRenderer.clear();
+    healthHUD.setVisible(false);
+    deathScreen.hide();
 
     const coopEvent = (kind: string, data: unknown): void => {
       const d = (data ?? {}) as { wave?: number; by?: string; item?: string; id?: string; kx?: number; kz?: number };
@@ -1042,6 +1120,8 @@ async function main(): Promise<void> {
   const applyModeUi = (mode: 'creative' | 'survival'): void => {
     if (net) return; // co-op drives its own hotbar
     hotbar.setShowCounts(mode === 'survival');
+    healthHUD.setVisible(mode === 'survival');
+    if (mode === 'survival') healthHUD.set(health.state.health, health.state.air);
     if (mode === 'survival') {
       hotbar.setIndex(survivalInv.selected);
       syncSurvivalHotbar();
@@ -1128,7 +1208,7 @@ async function main(): Promise<void> {
     if (locked) {
       hideAllPanels();
       panel = 'none';
-    } else if (screen === 'playing' && !uiOwnsCursor()) {
+    } else if (screen === 'playing' && panel !== 'dead' && !uiOwnsCursor()) {
       pauseMenu.show();
       panel = 'pause';
     }
@@ -1421,6 +1501,9 @@ async function main(): Promise<void> {
     } else {
       entities.update(dt, player.position);
       candleLights.update(dt, player.position);
+      // survival only, and only while actually playing — the pause menu, chat and the
+      // inventory screen suspend drowning and suffocation, exactly like single-player MC
+      if (active && survivalLocal() && !health.state.dead) health.update(dt, world, player);
       // ground items: simulate, then hand whatever the player walks over to the inventory.
       // `collect` returns how many were ACCEPTED — a full inventory leaves the remainder
       // on the floor instead of eating it.
