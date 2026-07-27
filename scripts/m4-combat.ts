@@ -73,12 +73,21 @@ async function main(): Promise<void> {
 
   host.send({ t: 'host:start' });
   const inv0 = (await player.waitFor((m) => m.t === 'inventory')) as Extract<ServerMessage, { t: 'inventory' }>;
-  await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build', 4000, 'build');
+  // capture our own position: block edits are reach-checked server-side, so place next to us
+  const bsnap = (await player.waitFor(
+    (m) => m.t === 'snapshot' && m.phase === 'build' && m.players.some((p) => p.id === pw.playerId),
+    4000,
+    'build',
+  )) as Extract<ServerMessage, { t: 'snapshot' }>;
+  const me = bsnap.players.find((p) => p.id === pw.playerId)!;
+  const bx = Math.floor(me.pos[0]) + 2;
+  const by = Math.floor(me.pos[1]);
+  const bz = Math.floor(me.pos[2]);
 
   // ── place a barricade: consumes one block, broadcasts the forced barricade block ──
-  player.send({ t: 'place', x: 10, y: 41, z: 10, id: 99 /* server ignores + forces barricade */ });
+  player.send({ t: 'place', x: bx, y: by, z: bz, id: 99 /* server ignores + forces barricade */ });
   const set = (await player.waitFor(
-    (m) => m.t === 'blockSet' && m.x === 10 && m.y === 41 && m.z === 10,
+    (m) => m.t === 'blockSet' && m.x === bx && m.y === by && m.z === bz,
     4000,
     'barricade blockSet',
   )) as Extract<ServerMessage, { t: 'blockSet' }>;

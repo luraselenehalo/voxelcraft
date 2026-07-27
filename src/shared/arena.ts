@@ -2,7 +2,7 @@
 // and the server build the EXACT same bounded map (no streaming, no per-client
 // seed dependence). NO Three.js / DOM.
 
-import { Block } from './registry';
+import { Block, MAX_BLOCK_ID } from './registry';
 
 export const ARENA = {
   size: 128, // edge length in blocks (centred on origin)
@@ -60,9 +60,10 @@ export function arenaSpawn(index: number): { x: number; y: number; z: number } {
   };
 }
 
-/** Block ids a player is allowed to place (server-side validation). */
+/** Block ids a player is allowed to place (server-side validation). Must be a real id
+ *  in the registry: an out-of-range value would desync (and re-mesh) every client. */
 export function placeableInArena(id: number): boolean {
-  return id > Block.Air && id !== Block.Bedrock;
+  return Number.isInteger(id) && id > Block.Air && id !== Block.Bedrock && id <= MAX_BLOCK_ID;
 }
 
 /** The central base pad + glowstone beacon — players must not be able to mine them. */

@@ -9,6 +9,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { decode, encode, type ClientMessage } from '../shared/protocol';
+import { MAX_WS_PAYLOAD_BYTES, MAX_SOCKETS_PER_ADDRESS } from '../shared/gameRules';
 import { Room } from './Room';
 
 const PORT = 8888;
@@ -93,7 +94,16 @@ function send(
 }
 
 const server = http.createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0] ?? '/');
+  // `decodeURIComponent('/%')` throws URIError — unguarded it escaped this callback, left
+  // the response unended (a leaked hung socket per request) and only the blanket
+  // uncaughtException handler kept the host alive. One curl could do it.
+  let urlPath: string;
+  try {
+    urlPath = decodeURIComponent((req.url ?? '/').split('?')[0] ?? '/');
+  } catch {
+    send(res, 400, 'Bad Request', 'text/plain; charset=utf-8');
+    return;
+  }
   const rel = urlPath === '/' ? '/index.html' : urlPath;
   const filePath = path.join(DIST, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
   if (!filePath.startsWith(DIST)) {
@@ -134,11 +144,63 @@ const SEED = (Math.random() * 0x7fffffff) | 0;
 const JOIN_URLS = localIPv4s().map((ip) => `http://${ip}:${PORT}/?code=${ROOM_CODE}`);
 const room = new Room(ROOM_CODE, SEED, JOIN_URLS.length ? JOIN_URLS : [`http://localhost:${PORT}/?code=${ROOM_CODE}`]);
 
-const wss = new WebSocketServer({ server });
+// A classroom host must survive ANY packet a bored student can send. Nothing below this
+// line may be able to end the process: an oversized frame, a malformed message, a socket
+// error or a bug inside a handler must cost at most one socket, never everyone's game.
+process.on('uncaughtException', (e) => {
+  console.error('[fatal-guard] uncaught exception (server kept running):', e);
+});
+process.on('unhandledRejection', (e) => {
+  console.error('[fatal-guard] unhandled rejection (server kept running):', e);
+});
+
+// maxPayload: no legitimate ClientMessage is anywhere near 64 KiB, and the default is
+// 100 MiB — which the server would dutifully buffer, stringify and JSON.parse.
+const wss = new WebSocketServer({ server, maxPayload: MAX_WS_PAYLOAD_BYTES });
+const socketsPerAddress = new Map<string, number>();
+
+/** Shape gate: `JSON.parse` happily returns null / 42 / [] — all of which used to reach
+ *  Room.handle and throw on `msg.t`, killing the process for the whole class. */
+function isClientMessage(m: unknown): m is ClientMessage {
+  return !!m && typeof m === 'object' && !Array.isArray(m) && typeof (m as { t?: unknown }).t === 'string';
+}
+
+/** Reply on a socket that may already be closing — never throw out of a message handler. */
+function safeReply(ws: { send: (d: string) => void }, reason: string): void {
+  try {
+    ws.send(encode({ t: 'error', reason }));
+  } catch {
+    /* socket gone */
+  }
+}
+
 wss.on('connection', (ws, req) => {
   const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
   const wantHost = params.get('host') === '1';
   const token = params.get('token') ?? '';
+  // one socket dying must never take the process with it (ws re-throws 'error' when the
+  // socket has no listener — an ordinary ECONNRESET was enough to end the session)
+  ws.on('error', (e) => console.warn('[ws] socket error:', (e as Error).message));
+
+  // cap concurrent sockets per machine so one laptop can't occupy every room slot
+  const addr = req.socket.remoteAddress ?? 'unknown';
+  const open = socketsPerAddress.get(addr) ?? 0;
+  if (open >= MAX_SOCKETS_PER_ADDRESS) {
+    try {
+      ws.send(encode({ t: 'error', reason: 'too-many-connections' }));
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  socketsPerAddress.set(addr, open + 1);
+  ws.on('close', () => {
+    const n = (socketsPerAddress.get(addr) ?? 1) - 1;
+    if (n <= 0) socketsPerAddress.delete(addr);
+    else socketsPerAddress.set(addr, n);
+  });
+
   if (room.isKicked(token)) {
     // a kicked player's auto-reconnect must not reclaim a slot
     try {
@@ -150,19 +212,30 @@ wss.on('connection', (ws, req) => {
     return;
   }
   const id = room.join(ws, wantHost, token);
+  if (!id) return; // room full — join() already sent the error and closed the socket
   console.log(`[ws] ${id} connected${wantHost ? ' (host)' : ''} — ${room.playerCount} online`);
   ws.on('message', (raw) => {
-    let msg: ClientMessage;
+    let msg: unknown;
     try {
-      msg = decode<ClientMessage>(raw.toString());
+      msg = decode<unknown>(raw.toString());
     } catch {
-      ws.send(encode({ t: 'error', reason: 'bad-json' }));
+      safeReply(ws, 'bad-json');
       return;
     }
-    room.handle(id, msg);
+    if (!isClientMessage(msg)) {
+      safeReply(ws, 'bad-message');
+      return;
+    }
+    // Last line of defence: a bug in ANY handler must cost this one message, not the room.
+    try {
+      room.handle(id, msg);
+    } catch (e) {
+      console.error(`[ws] handler error on '${msg.t}' from ${id}:`, (e as Error).message);
+      safeReply(ws, 'bad-message');
+    }
   });
   ws.on('close', () => {
-    room.leave(id);
+    room.leave(id, ws); // pass the socket: only the slot's CURRENT socket may close it
     console.log(`[ws] ${id} disconnected — ${room.playerCount} online`);
   });
 });

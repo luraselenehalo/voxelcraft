@@ -15,6 +15,10 @@ export type WeaponType = 'sword' | 'axe' | 'spear';
 export interface WeaponInst {
   type: WeaponType;
   level: number;
+  /** coins actually spent on this instance (buy + upgrades). Drives the sell refund so
+   *  free levels (airdrop crates) can't be sold back at the catalog price. Absent on
+   *  the starting loadout → the refund falls back to the catalog value. */
+  paid?: number;
 }
 
 /** Magic power-up kinds (Pass 2 shop). */

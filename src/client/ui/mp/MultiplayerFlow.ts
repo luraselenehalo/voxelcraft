@@ -82,13 +82,22 @@ export class MultiplayerFlow {
         this.lobby.setPlayers(msg.players, this.conn?.playerId ?? '');
         if (msg.phase !== 'lobby' && !this.started) this.onStart();
         break;
-      case 'error':
-        if (msg.reason === 'wrong-code') {
-          this.join.showError('Wrong room code — check the host screen.');
+      case 'error': {
+        const refusal =
+          msg.reason === 'wrong-code'
+            ? 'Wrong room code — check the host screen.'
+            : msg.reason === 'room-full'
+              ? 'This room is full — ask the teacher to make space.'
+              : msg.reason === 'too-many-connections'
+                ? 'Too many tabs open from this computer — close the others and try again.'
+                : null;
+        if (refusal) {
+          this.join.showError(refusal);
           this.lobby.hide();
           this.join.show();
         }
         break;
+      }
       default:
         break;
     }

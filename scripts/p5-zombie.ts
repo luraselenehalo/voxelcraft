@@ -73,7 +73,7 @@ function main(): void {
     check(ai.debugList()[0]!.target === null, 'A rolled "ignore" → zombie stays on the base');
 
     // A hits the zombie → must override the ignore and commit to A
-    const r = ai.attack(id, A.x, A.z, 1, 0, 100, 'A'); // big reach so it lands; dmg 1 (survives)
+    const r = ai.attack(id, A.x, A.y, A.z, 1, 0, 100, 'A'); // big reach so it lands; dmg 1 (survives)
     check(r === 'hit', 'the hit lands (non-fatal)');
     check(ai.debugList()[0]!.target === 'A', 'aggro-on-damage OVERRIDES the ignore roll → targets the attacker');
 
@@ -88,7 +88,7 @@ function main(): void {
 
     // another hit re-aggros even after returning to base
     const back = ai.debugList()[0]!;
-    ai.attack(id, back.x + 1, back.z, 1, 0, 100, 'A');
+    ai.attack(id, back.x + 1, back.y, back.z, 1, 0, 100, 'A');
     check(ai.debugList()[0]!.target === 'A', 'a second hit re-aggros onto the attacker');
   }
 
@@ -177,7 +177,8 @@ function main(): void {
       for (let i = 0; i < 45; i++) ai.step(1 / 20, [P], i * (1 / 20), noop, noop, noop, onCrack); // chew partway
       check(stages.length > 0 && stages[stages.length - 1]! > 0, 'a crack is showing mid-chew');
       const zid = ai.debugList()[0]!.id;
-      const res = ai.attack(zid, cornerX + 1.0, cornerZ, 999, 0, 100, undefined, onCrack); // lethal hit
+      const zpos = ai.debugList()[0]!;
+      const res = ai.attack(zid, cornerX + 1.0, zpos.y, cornerZ, 999, 0, 100, undefined, onCrack); // lethal hit
       check(res === 'kill', 'the chewing zombie is killed');
       check(stages[stages.length - 1] === 0, 'killing mid-chew emits a stage-0 crack clear (no TTL wait)');
     } finally {

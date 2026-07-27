@@ -81,10 +81,16 @@ async function main(): Promise<void> {
 
   host.send({ t: 'host:start' });
   const inv0 = (await player.waitFor((m) => m.t === 'inventory')) as Extract<ServerMessage, { t: 'inventory' }>;
-  await player.waitFor((m) => m.t === 'snapshot' && m.phase === 'build', 4000, 'build');
+  // block edits are reach-checked server-side → place next to where we actually are
+  const bsnap = (await player.waitFor(
+    (m) => m.t === 'snapshot' && m.phase === 'build' && m.players.some((p) => p.id === myId),
+    4000,
+    'build',
+  )) as Extract<ServerMessage, { t: 'snapshot' }>;
+  const mePos = bsnap.players.find((p) => p.id === myId)!.pos;
 
   // change inventory before death (place a barricade: 24 → 23) to prove respawn resets it
-  player.send({ t: 'place', x: 8, y: 41, z: 8, id: 0 });
+  player.send({ t: 'place', x: Math.floor(mePos[0]) + 2, y: Math.floor(mePos[1]), z: Math.floor(mePos[2]), id: 0 });
   await player.waitFor((m) => m.t === 'inventory', 4000, 'inv after place');
 
   // stand on a zombie until it kills us. Require seeing the player ALIVE first, so a

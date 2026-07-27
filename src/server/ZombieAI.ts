@@ -75,8 +75,14 @@ export class ZombieAI {
   }
 
   /** Test-only: lightweight view of each zombie's position + current target. */
-  debugList(): { id: number; x: number; z: number; target: string | null }[] {
-    return [...this.zombies.values()].map((z) => ({ id: z.id, x: z.position.x, z: z.position.z, target: z.targetPid }));
+  debugList(): { id: number; x: number; y: number; z: number; target: string | null }[] {
+    return [...this.zombies.values()].map((z) => ({
+      id: z.id,
+      x: z.position.x,
+      y: z.position.y, // melee is height-limited both ways, so tests need it
+      z: z.position.z,
+      target: z.targetPid,
+    }));
   }
 
   /** Begin a wave: `count` zombies will trickle in, each with `hp`/`speed`. */
@@ -305,6 +311,7 @@ export class ZombieAI {
   attack(
     id: number,
     px: number,
+    py: number,
     pz: number,
     dmg: number,
     knockback: number,
@@ -317,6 +324,9 @@ export class ZombieAI {
     const dx = z.position.x - px;
     const dz = z.position.z - pz;
     if (dx * dx + dz * dz > reach * reach) return 'miss';
+    // melee must be SYMMETRIC: a zombie can't hit a target more than REACH_HEIGHT above
+    // it (see step), so a player on a pillar must not be able to hit down either.
+    if (Math.abs(z.position.y - py) > REACH_HEIGHT) return 'miss';
     z.hp -= dmg;
     const d = Math.hypot(dx, dz) || 1;
     z.kx += (dx / d) * knockback;

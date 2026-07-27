@@ -3,7 +3,9 @@ import { Block } from '../blocks/registry';
 
 export const PLAYER_WIDTH = 0.6;
 export const PLAYER_HEIGHT = 1.8;
-export const EYE_HEIGHT = 1.62;
+// single source of truth — the server measures interaction reach from the same origin
+export { PLAYER_EYE_HEIGHT as EYE_HEIGHT } from '../../shared/gameRules';
+import { PLAYER_EYE_HEIGHT as EYE_HEIGHT } from '../../shared/gameRules';
 
 /**
  * Player state. `position` is the FEET point (centre on X/Z, bottom on Y).

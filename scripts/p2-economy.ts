@@ -161,7 +161,11 @@ async function main(): Promise<void> {
   const coinsBeforeSell = i1!.coins;
   const i2 = await buy({ t: 'shop', action: { kind: 'sellWeapon', slot: 1 } }, 'sell spear');
   check(!!i2 && i2.inv.weapons.length === 1, 'sell weapon frees a slot');
-  check(!!i2 && i2.coins === coinsBeforeSell + weaponSellRefund({ type: 'spear', level: 1 }), 'selling refunds a fraction');
+  // the refund is a fraction of what was actually SPENT (the server stamps `paid` on buy)
+  check(
+    !!i2 && i2.coins === coinsBeforeSell + weaponSellRefund({ type: 'spear', level: 1, paid: weaponBuyCost('spear') }),
+    'selling refunds a fraction',
+  );
 
   const i3 = await buy({ t: 'shop', action: { kind: 'buyConsumable', item: 'potion' } }, 'buy potion');
   check(!!i3 && i3.inv.potions === i2!.inv.potions + 1 && i3.coins === i2!.coins - SHOP_CONSUMABLES.potion.price, 'buy a consumable (potion)');

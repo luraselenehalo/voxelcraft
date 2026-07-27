@@ -81,8 +81,69 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
   FP arm ยังเป็นเลเยอร์เดียว (ไม่มี sleeve overlay) ด้วย. ตัวบุคคลที่สามยังมี depth ปกติ + overlay 2 ชั้น
 - หมายเหตุ: preview แบบ headless อาจ throttle requestAnimationFrame (เกมหยุดนิ่ง frame=0) ถ้าแท็บไม่ active — เป็นเรื่อง env ไม่ใช่บั๊กโค้ด
 
+## แผนงานถัดไป (Minecraft parity roadmap P0–P8)
+ดู `docs/superpowers/specs/2026-07-27-minecraft-parity-roadmap-design.md` — เป้าหมายคือ **Survival เต็มรูปแบบ**
+แบ่งเป็น P0 (MP hardening) → P1 (format prep: `voxels`→Uint16 + `states` lazy) → P2 (วงจรขุด) → P3 (survival
+gamemode + มอนสเตอร์กลางคืน) → P4 (เครื่องมือ) → P5 (รูปทรงใน mesher) → P6 (โลก+บรรยากาศ) → P7 (คราฟต์เต็ม) →
+P8 (แสงเงา + ตั้งค่าแบบ MC). **P0 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+
 ## Multiplayer (Phase 8 — co-op "Classroom Survival", ดู `PLAN_MULTIPLAYER.md`)
-สถานะ: **M0–M8 เสร็จ** + **M9 Pass 1 (bugfix + combat feel) + Pass 2 (economy/shop) + Pass 3 (opt-in questions + ghost fix) + Pass 4 (mid-wave questions + AI + HUD rework) เสร็จ**
+สถานะ: **M0–M8 เสร็จ** + **M9 Pass 1 (bugfix + combat feel) + Pass 2 (economy/shop) + Pass 3 (opt-in questions + ghost fix) + Pass 4 (mid-wave questions + AI + HUD rework) + P0 (security hardening) เสร็จ**
+- **P0 — MP hardening (จาก security audit 2026-07-27, 37 ช่องโหว่ยืนยัน):**
+  - **crash guards (เคยตายทั้งห้องด้วยข้อความเดียว):** `ws.send('null')` → `JSON.parse` ผ่าน → `msg.t` throw;
+    `{"t":"shop"}` → `action.kind` throw; ECONNRESET → ไม่มี `ws.on('error')` → EventEmitter rethrow.
+    แก้ใน `server/main.ts`: `isClientMessage()` gate หลัง decode, ครอบ `room.handle` ด้วย try/catch,
+    `ws.on('error')`, `process.on('uncaughtException'/'unhandledRejection')`, `maxPayload`
+  - **soft-lock:** `stepPhase` เช็ค `this.phase !== 'wave'` **หลัง** `zombies.step` (เดิม endGame ตอนฐานพัง
+    แล้ว tail ยังวิ่ง `endWave→enterBuild` ทำให้ห้องฟื้นทั้งที่ baseHp=0 และปุ่ม Start ตาย); `endGame` idempotent;
+    `startGame` ล้าง `paused`; ghost bonus question จำกัด `MAX_GHOST_QUESTIONS_PER_DEATH` (ทำให้ repair มีขอบเขต
+    → ทีมตายหมด = ฐานพัง = **แพ้** ซึ่งเป็นทางออกที่ถูก ไม่ใช่ตัดจบเวฟ)
+  - **host/session:** `disconnectedAt` เป็น **wall-clock** ไม่ใช่ `elapsed` (เดิม host pause แล้วหลุด = ห้องแข็งถาวร
+    เพราะ elapsed หยุดเดิน grace เลยไม่มีวันหมด); `vacateHost`/`hostSlotOpen`/`releaseHostIfAbandoned`;
+    `leave(id, ws)` เช็ค `c.ws !== ws` (กัน socket เก่าที่ปิดช้าไปตัด session ที่เพิ่งต่อใหม่ / ล้างห้องทิ้ง);
+    `reattach` รับ `wantHost`; ไม่ reattach เข้า slot ที่ยัง connected; `MAX_PLAYERS` + per-IP socket cap
+  - **anti-cheat:** `acceptMove` ตรวจความต่อเนื่อง — **แยกแกน**: แนวนอน `MAX_MOVE_SPEED`(16), ลง `MAX_FALL_SPEED`(60,
+    เพราะ `Controller.TERMINAL`=55 → ถ้ารวมแกนคนตกจากกำแพงตอนเน็ตกระตุกจะโดนดึงกลับ), ขึ้นใช้ลิมิตแนวนอน;
+    ผิด = คงตำแหน่งเดิม + ส่ง `correction` + เปิด `MOVE_GRACE_SEC` ให้ client resync. `canEdit` = integer cell +
+    `MAX_EDIT_REACH`(7) + edit rate cap (host ยกเว้น reach). `ZombieAI.attack` รับ `py` แล้วใช้ `REACH_HEIGHT`
+    เดียวกับซอมบี้ → melee **สมมาตร** (ยืนบนเสาฟันลงไม่ได้แล้ว)
+  - **pause guard เปลี่ยนเป็น allow-list** (`join|chat|ping|host:*`) — เดิมเป็น block-list ที่ลืม `voteSkip`/`shop`
+  - **hygiene:** rate limit ต่อ client (`MAX_MSGS_PER_SEC`/`MAX_EDITS_PER_SEC`/`CHAT_MIN_INTERVAL_SEC`),
+    `join` ซ้ำไม่ล้างโหวต skip (`wasJoined`), `skin` cap ความยาว, `useItem` allow-list, `handleShop` ตรวจ
+    `action`+`slot`, `isWeaponInst` กัน "ลังพิษ" ที่ทำให้เพื่อนที่เก็บไปตายตอนฟัน, `weaponTier` fallback FISTS
+    แทน throw, `WeaponInst.paid` → ขายคืนตามที่จ่ายจริง (เลเวลฟรีจากลังคืน 0)
+  - **รอบแก้ที่ 2 (จาก adversarial review ของ diff เอง — เจอ 3 regression ที่พาสแรกสร้างขึ้น):**
+    - **`hostSlotOpen` ต้องเคารพ `HOST_ABANDON_SEC`** ⚠️ พาสแรกเปิด slot ทันทีที่ socket ครูหลุด → นักเรียนที่
+      reconnect `?host=1` วนลูปยึด host ได้ตอนครูรีเฟรช/เน็ตกระพริบ (ได้ kick/end/pause + creative + อมตะ +
+      **ยกเว้น movement check**) และครูโดนลดเป็น player ถาวร = privilege escalation ที่แย่กว่าเดิม
+    - **`moveGraceUntil` ห้ามตั้งตอน reject** ⚠️ พาสแรกทำให้ตัวเช็ค**ปลดอาวุธตัวเอง**: ส่ง move ที่ผิด 1 ครั้ง
+      → ได้ 1.5 วิที่ตำแหน่งอะไรก็ผ่าน → teleport ได้เหมือนเดิม. grace มีไว้สำหรับ teleport ที่ **server** ทำ
+      (spawn/respawn/anti-fly) เท่านั้น; ตอน reject แค่ throttle correction (`CORRECTION_MIN_INTERVAL_MS`)
+    - **reattach ต้องทำแม้ slot ยังดู `connected`** ⚠️ ไม่มี ws heartbeat → wifi หลุดแบบไม่มี FIN ทำให้ socket
+      เก่าค้างสถานะ connected เป็นชั่วโมง; พาสแรกเลยไม่ reattach → นักเรียนได้ slot ใหม่ (เหรียญ/ของหาย) และ
+      slot ผีบล็อกโหวต skip ทั้งแมตช์. แก้: ปิด socket เก่าแล้ว reattach (token เป็น per-tab random ไม่รั่ว)
+    - MAX_PLAYERS นับเฉพาะ `connected` (ไม่งั้น connect→join→close วนลูปจอง slot จนห้องเต็มด้วยผี)
+    - chat throttle ใช้ **wall-clock** (ใช้ `elapsed` = แชทได้คนละ 1 ข้อความตลอดกาลใน lobby/paused/ended)
+    - `checkSkipVote` bail ตอน paused (เรียกจาก `leave`/`prune` ซึ่งอยู่นอก pause gate)
+    - `join` ซ้ำที่ไม่เปลี่ยนอะไร ไม่ re-broadcast lobby (กัน amplification)
+    - ผีได้รับการยกเว้น movement check (ผีบินที่ 14×2.2 = 30.8 บล็อก/วิ > ลิมิต 16 → โดนดึงกลับผิด ๆ)
+    - `MAX_EDIT_REACH` 7→**8** + วัดจาก `PLAYER_EYE_HEIGHT` (1.62 ย้ายมาอยู่ `gameRules` เป็น single source
+      of truth, `Player.ts` re-export) — เดิม client raycast ถึง 6 ถึง**หน้า**บล็อก = ศูนย์กลางไกลได้ 6.87
+      บวก lag 0.6 → วางบล็อกปลายระยะตอนวิ่งจะหายเงียบ ๆ
+    - `weaponSellRefund` คืน 0 เมื่อไม่มี `paid` + `STARTING_LOADOUT`/`grantItem` stamp `paid: 0`
+      (เดิม fallback ราคา catalog = ขายดาบเริ่มต้นฟรีได้ 12 เหรียญ ซ้ำได้ทุกครั้งที่ตาย)
+    - failsafe ใช้ `abandonWave()` (เข้า prep เดิม) ไม่ใช่ `endWave()` — เดิมถ้าเวฟ 10 ทีมตายหมดจะได้ **ชนะ**
+      + gate ด้วย `hasSurvivalPlayers()` (ครูทดสอบคนเดียวจะไม่โดนเลื่อนเวฟอัตโนมัติ)
+    - `endGame` เคลียร์ `ghostQ` + ส่ง snapshot สุดท้าย (phase `ended` ไม่ broadcast แล้ว → client ค้างจอ PAUSED)
+    - `decodeURIComponent` ใน HTTP handler มี try/catch (`curl 'host:8888/%'` เคยทำ response ค้างไม่ปิด)
+    - client หยุด auto-reconnect + โชว์ข้อความเมื่อได้ `room-full`/`too-many-connections`
+  - **⚠️ ข้อจำกัดที่รู้ตัว:** travel budget โตตาม dt (clamp 2s) → คนที่จงใจส่ง move ห่าง ๆ ยังกระโดดได้ ~36 บล็อก/2วิ
+    (เร็วกว่าปกติ ~2 เท่า แต่ไม่ใช่ teleport อิสระ) ปิดสนิทต้อง simulate movement ฝั่ง server
+  - **ทดสอบ:** `scripts/p0-hardening.ts` (**38 checks**: crash barrage 39 payload, reach, integer cell, crate
+    integrity, sell refund, skip-vote, pause, movement รวม **ตกเร็วต้องไม่โดนดึงกลับ** + **reject ต้องไม่ให้ amnesty**,
+    rate limit, chat wall-clock, caps, defeat→restart, reconnect ทับ socket ค้าง, host ขโมยไม่ได้) — รัน
+    **โดยไม่ตั้ง** `VOXEL_TEST_NO_SPEED_CHECK`. เทสต์เดิมทั้งหมดต้องตั้ง `VOXEL_TEST_NO_SPEED_CHECK=1`
+    (มันขับ sim ด้วยการ teleport ไปทับซอมบี้ ซึ่ง client จริงทำไม่ได้)
 - M9 Pass 4 ที่ทำแล้ว (question rework + playtest fixes A–H):
   - **(A) night god-ray bug:** GodRays กินทิศ "clamped" sun (y≥0.25 กันมอบดำ) เลยติดตอนกลางคืน → smudge/streak บนฟ้า. แก้: `Atmosphere.sunDirReal` (y ติดลบกลางคืน) ส่งเข้า `Engine.updateSun(...,godRayDir)`; GodRays เพิ่ม gate `elev<=0 → off` + `!(intensity>0.01)` กัน NaN. เช็ค in-browser: กลางคืน render()→false
   - **(B) pointer lock:** `Input.requestLock` retry หลัง ~1.3s (browser บล็อก re-lock ~1.25s หลัง Esc) + **click-to-relock** ใน onPointerDown (กันทุก path ที่หลุด lock). ตอบคำถามด้วย **เมาส์**: accept→`exitPointerLock` โชว์ cursor→คลิกปุ่ม→re-lock ตอนตอบ (1–4 ยังเป็น shortcut, ย้ายมาก่อน lock gate)

@@ -70,8 +70,13 @@ export class Connection {
         this.playerId = msg.playerId;
         this.role = msg.role;
         this.code = msg.code;
-      } else if (msg.t === 'error' && msg.reason === 'kicked') {
-        this.manualClose = true; // host removed us → do not auto-reconnect
+      } else if (
+        msg.t === 'error' &&
+        (msg.reason === 'kicked' || msg.reason === 'room-full' || msg.reason === 'too-many-connections')
+      ) {
+        // the server refused this socket on purpose — retrying every second forever would
+        // just hammer the host and show the student nothing
+        this.manualClose = true;
       }
       this.handlers.forEach((h) => h(msg));
     };

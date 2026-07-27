@@ -12,6 +12,13 @@ export interface BlockSet {
   id: number;
 }
 
+/** A real voxel cell? Fractional or non-finite coords are unrepresentable on the client
+ *  (they index a TypedArray at a fractional index, which JS silently drops) but WOULD
+ *  live forever in the server's edit map and be replayed to every joiner. Reject early. */
+function isCell(x: number, y: number, z: number): boolean {
+  return Number.isInteger(x) && Number.isInteger(y) && Number.isInteger(z);
+}
+
 export class ServerWorld {
   private readonly edits = new Map<string, number>(); // "x,y,z" → block id
   private readonly placed = new Set<string>(); // positions a player placed a block this match
@@ -44,6 +51,7 @@ export class ServerWorld {
   /** Validate + apply a break. `placedOnly` (survival players) restricts breaking to
    *  blocks players placed this match — never terrain. Returns the blockSet, or null. */
   tryBreak(x: number, y: number, z: number, placedOnly = false): BlockSet | null {
+    if (!isCell(x, y, z)) return null; // fractional/NaN coords would mint permanent phantom edits
     if (!inArena(x, z) || y <= 0 || y >= ARENA_TOP) return null;
     if (isProtectedArenaBlock(x, y, z)) return null; // can't mine the base pad / beacon
     if (placedOnly && !this.isPlaced(x, y, z)) return null; // survival: only player-placed blocks
@@ -56,6 +64,7 @@ export class ServerWorld {
 
   /** Validate + apply a place. Returns the blockSet to broadcast, or null if rejected. */
   tryPlace(x: number, y: number, z: number, id: number): BlockSet | null {
+    if (!isCell(x, y, z)) return null;
     if (!inArena(x, z) || y < 1 || y >= ARENA_TOP) return null;
     if (!placeableInArena(id)) return null;
     if (this.blockAt(x, y, z) !== Block.Air) return null; // only into empty space

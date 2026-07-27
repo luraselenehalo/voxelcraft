@@ -105,7 +105,8 @@ export const REWARD_FRACTION: Record<RewardTier, number> = { 0: 0, 1: 0.5, 2: 1 
 // Players are NOT in creative: they start with a basic sword + a barricade stash and
 // a melee fist fallback, and earn coins (by killing zombies) to spend in the shop.
 export const STARTING_LOADOUT: PlayerInventory = {
-  weapons: [{ type: 'sword', level: 1 }],
+  // paid: 0 — the starting sword was never bought, so selling it must refund nothing
+  weapons: [{ type: 'sword', level: 1, paid: 0 }],
   activeWeapon: 0,
   potions: 1,
   repairKits: 0,
@@ -180,26 +181,47 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
 export const FISTS: WeaponTier = { damage: 3, knockback: 3, cooldownSec: 0.6, reach: 3, price: 0 };
 export const SELL_REFUND_FRACTION = 0.5; // fraction of the coins invested refunded on sell
 
-export function weaponMaxLevel(type: WeaponType): number {
-  return WEAPONS[type].tiers.length;
+/** Is this a well-formed weapon instance? Guards every boundary a client value can
+ *  reach a weapon through (shop slots, dropped crates, pickups) — an object that fails
+ *  this must never enter an inventory, or the next swing throws and kills the server. */
+export function isWeaponInst(w: unknown): w is WeaponInst {
+  if (!w || typeof w !== 'object') return false;
+  const c = w as { type?: unknown; level?: unknown };
+  if (typeof c.type !== 'string' || !Object.prototype.hasOwnProperty.call(WEAPONS, c.type)) return false;
+  return Number.isInteger(c.level) && (c.level as number) >= 1 && (c.level as number) <= weaponMaxLevel(c.type as WeaponType);
 }
+
+export function weaponMaxLevel(type: WeaponType): number {
+  return WEAPONS[type]?.tiers.length ?? 0;
+}
+/** Never throws: an unknown type or a junk level falls back to fists / the nearest tier. */
 export function weaponTier(w: WeaponInst): WeaponTier {
-  const t = WEAPONS[w.type].tiers;
-  return t[Math.max(0, Math.min(t.length - 1, w.level - 1))]!;
+  const def = WEAPONS[w?.type];
+  if (!def) return FISTS;
+  const t = def.tiers;
+  const lvl = Number.isFinite(w.level) ? w.level : 1;
+  return t[Math.max(0, Math.min(t.length - 1, lvl - 1))]!;
 }
 export function weaponBuyCost(type: WeaponType): number {
-  return WEAPONS[type].tiers[0]!.price;
+  return WEAPONS[type]?.tiers[0]?.price ?? -1;
 }
-/** Coins to upgrade this weapon one level, or -1 if already maxed. */
+/** Coins to upgrade this weapon one level, or -1 if already maxed / unknown. */
 export function weaponUpgradeCost(w: WeaponInst): number {
-  if (w.level >= weaponMaxLevel(w.type)) return -1;
-  return WEAPONS[w.type].tiers[w.level]!.price; // tier index `level` is the next level's tier
+  const def = WEAPONS[w?.type];
+  if (!def || w.level >= weaponMaxLevel(w.type)) return -1;
+  return def.tiers[w.level]?.price ?? -1; // tier index `level` is the next level's tier
 }
-/** Coins refunded for selling this weapon (a fraction of total invested). */
+/** Coins refunded for selling this weapon: a fraction of what was actually SPENT on it.
+ *  Levels gained for free (airdrop crates) refund nothing — otherwise a free upgrade
+ *  could be sold back at the catalog price and print coins. Falls back to the catalog
+ *  for instances minted before spend tracking (the starting loadout). */
 export function weaponSellRefund(w: WeaponInst): number {
-  let invested = 0;
-  for (let i = 0; i < w.level; i++) invested += WEAPONS[w.type].tiers[i]!.price;
-  return Math.floor(invested * SELL_REFUND_FRACTION);
+  if (!WEAPONS[w?.type]) return 0;
+  // Every mint site stamps `paid` (buy, upgrade, the starting loadout, grantItem's
+  // fallback), so a missing value means the instance was never paid for — refund nothing.
+  // Falling back to the catalog price here is exactly how a free airdrop level, or the
+  // free starting sword, could be sold back for coins that were never spent.
+  return Math.floor(Math.max(0, w.paid ?? 0) * SELL_REFUND_FRACTION);
 }
 
 /** Stats of the player's currently-equipped weapon (or fists if none). */
@@ -260,7 +282,8 @@ export function grantItem(inv: PlayerInventory, kind: ItemKind): void {
     case 'sword': {
       // upgrade the active weapon a level (or hand out a sword if somehow weaponless)
       const w = inv.weapons[inv.activeWeapon] ?? inv.weapons[0];
-      if (!w) inv.weapons.push({ type: 'sword', level: 1 });
+      // free from a crate → paid stays where it was, so the sell refund never grows
+      if (!w) inv.weapons.push({ type: 'sword', level: 1, paid: 0 });
       else if (w.level < weaponMaxLevel(w.type)) w.level += 1;
       break;
     }
@@ -276,8 +299,10 @@ export function grantItem(inv: PlayerInventory, kind: ItemKind): void {
   }
 }
 
-/** Add a weapon to the loadout if there's a free slot. Returns false if full. */
+/** Add a weapon to the loadout if there's a free slot. Returns false if full — or if the
+ *  instance is malformed, so a poisoned crate can never enter someone else's inventory. */
 export function addWeapon(inv: PlayerInventory, w: WeaponInst): boolean {
+  if (!isWeaponInst(w)) return false;
   if (inv.weapons.length >= MAX_WEAPON_SLOTS) return false;
   inv.weapons.push({ ...w });
   return true;
@@ -354,3 +379,54 @@ export const SNAPSHOT_HZ = 12;
 export const CLIENT_INPUT_HZ = 20;
 export const INTERP_DELAY_MS = 100;
 export const MAX_PLAYERS = 40;
+
+// ── P0 hardening: server-side trust limits ──
+// The threat model is a student with devtools: any message, any order, any rate, any
+// payload. Everything below is a server-enforced ceiling — never a client-side hint.
+export const MAX_WS_PAYLOAD_BYTES = 64 * 1024; // ws frame cap (no real message is near this)
+export const MAX_SOCKETS_PER_ADDRESS = 8; // concurrent sockets from one machine
+export const MAX_MSGS_PER_SEC = 90; // per-client message rate (move alone is 20/s)
+export const MAX_EDITS_PER_SEC = 12; // per-client break/place rate
+export const CHAT_MIN_INTERVAL_SEC = 0.6; // per-client gap between chat messages
+export const MAX_SKIN_ID_LEN = 32; // skin ids are re-broadcast to everyone — cap the amplification
+
+/** Camera height above the player's feet. Shared so the SERVER measures interaction
+ *  reach from the same origin the client raycasts from — a mismatch here shows up as
+ *  randomly-dropped block edits at the far end of the crosshair. */
+export const PLAYER_EYE_HEIGHT = 1.62;
+
+/** Max distance from a player's eye to the CENTRE of a block they may break or place.
+ *  The client raycasts to REACH = 6 measured to the block's entry FACE, so a legitimate
+ *  target centre can be 6 + √3/2 ≈ 6.87 away, plus up to ~0.6 blocks of travel since the
+ *  last move packet (20 Hz × 12 blocks/sec sprinting). 8 clears that; the exploit this
+ *  blocks is building across the 128-block arena. */
+export const MAX_EDIT_REACH = 8;
+/** Hard ceiling on accepted HORIZONTAL client movement (blocks/sec). Walk 5.2 × sprint
+ *  1.7 × maxed Swift Boots (1 + 2×0.18) = 12.02 — anything past this is a teleport.
+ *  Ghosts fly far faster (14 × 2.2) and are exempted in acceptMove instead. */
+export const MAX_MOVE_SPEED = 16;
+/** Ceiling on accepted DOWNWARD movement. Falling is capped at TERMINAL = 55 blocks/sec
+ *  in the client controller, so the vertical budget MUST be generous or a legitimate fall
+ *  through a lag spike gets rubber-banded back up. Upward movement is held to
+ *  MAX_MOVE_SPEED instead (jump is 8.6), so a teleport upward is still caught. */
+export const MAX_FALL_SPEED = 60;
+/** Extra travel allowed per move packet, absorbing lag spikes and knockback impulses. */
+export const MOVE_TOLERANCE_BLOCKS = 4;
+/** After a server-issued correction (respawn/teleport) skip the continuity check briefly. */
+export const MOVE_GRACE_SEC = 1.5;
+
+/** Bonus questions a ghost may be offered per death — stops a dead student farming
+ *  base repair (which can stall a wave forever) and the stats CSV. */
+export const MAX_GHOST_QUESTIONS_PER_DEATH = 3;
+/** LAST-RESORT unstick for a wave with no living survival players.
+ *
+ *  A team wipe is supposed to end in DEFEAT: ghosts can't kill, so the zombies grind the
+ *  base down and `endGame(false)` fires. That path is guaranteed to terminate now that
+ *  ghost repair is capped (MAX_GHOST_QUESTIONS_PER_DEATH × GHOST_BASE_REPAIR is finite,
+ *  while zombie damage is not) — so this timeout must be LONG enough never to pre-empt it,
+ *  or dying as a team would carry no cost at all. It only catches the pathological case
+ *  where nothing can damage the base either. */
+export const NO_SURVIVOR_WAVE_TIMEOUT_SEC = 240;
+/** A disconnected host is considered abandoned after this long: the room auto-unpauses
+ *  and the host slot can be reclaimed, so a teacher's dead laptop can't freeze the room. */
+export const HOST_ABANDON_SEC = 20;

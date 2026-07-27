@@ -3,7 +3,7 @@
 // who walks onto a crate collects it. Pure Node — NO Three.js / DOM.
 
 import { ARENA, ARENA_HALF } from '../shared/arena';
-import { DROP_WEIGHTS } from '../shared/gameRules';
+import { DROP_WEIGHTS, isWeaponInst } from '../shared/gameRules';
 import type { DropSnapshot, ItemKind, WeaponInst } from '../shared/protocol';
 
 export interface DropContents {
@@ -57,8 +57,11 @@ export class Drops {
     }
   }
 
-  /** Spawn a single crate carrying a specific weapon (a dropped/shared weapon). */
+  /** Spawn a single crate carrying a specific weapon (a dropped/shared weapon).
+   *  Rejects a malformed instance: a poisoned crate would crash whoever picks it up. */
   spawnWeapon(x: number, z: number, weapon: WeaponInst): void {
+    if (!isWeaponInst(weapon)) return;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
     const id = this.nextId++;
     this.drops.set(id, { id, x, y: ARENA.groundY + 1, z, kind: 'weapon', weapon: { ...weapon } });
   }

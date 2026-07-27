@@ -20,7 +20,7 @@ import {
   type ServerMessage,
   type ShopAction,
 } from '../shared/protocol';
-import { arenaSpawn, ARENA, ARENA_TOP } from '../shared/arena';
+import { arenaSpawn, ARENA, ARENA_TOP, inArena } from '../shared/arena';
 import { isSolid } from '../shared/registry';
 import {
   BASE_HP,
@@ -67,6 +67,20 @@ import {
   GHOST_ANSWER_TIME_SEC,
   FLY_GRACE_SEC,
   FLY_MAX_RISE,
+  MAX_PLAYERS,
+  MAX_MSGS_PER_SEC,
+  MAX_EDITS_PER_SEC,
+  MAX_EDIT_REACH,
+  PLAYER_EYE_HEIGHT,
+  MAX_MOVE_SPEED,
+  MAX_FALL_SPEED,
+  MOVE_TOLERANCE_BLOCKS,
+  MOVE_GRACE_SEC,
+  CHAT_MIN_INTERVAL_SEC,
+  MAX_SKIN_ID_LEN,
+  MAX_GHOST_QUESTIONS_PER_DEATH,
+  NO_SURVIVOR_WAVE_TIMEOUT_SEC,
+  HOST_ABANDON_SEC,
   type RewardTier,
 } from '../shared/gameRules';
 import { ServerWorld } from './ServerWorld';
@@ -83,7 +97,10 @@ interface Client {
   role: Role;
   joined: boolean;
   connected: boolean;
-  disconnectedAt: number; // server elapsed time the socket dropped (for the reconnect grace)
+  /** WALL-CLOCK ms the socket dropped. Deliberately not sim time: `elapsed` freezes while
+   *  the host has the game paused, and a paused room must still expire dead slots — else a
+   *  host that pauses and then drops freezes the room forever (nobody can reclaim host). */
+  disconnectedAt: number;
   x: number;
   y: number;
   z: number;
@@ -99,9 +116,19 @@ interface Client {
   ghost: boolean; // hp 0 → spectating until the wave ends
   ghostQ: { qid: number; correct: number; deadline: number } | null; // active bonus question
   ghostQNext: number; // earliest elapsed time the next bonus question may be offered
+  ghostQCount: number; // bonus questions offered since this death (capped)
   // anti-fly tracking (non-host players)
   groundY: number; // last Y at which the player was supported
   airborneTime: number; // seconds continuously unsupported
+  // ── P0 anti-cheat / anti-flood bookkeeping (wall-clock ms unless noted) ──
+  moveGraceUntil: number; // skip the movement check until this time (after a SERVER teleport)
+  lastMoveAt: number; // when the last move was processed
+  lastCorrectionAt: number; // throttles rubber-band corrections
+  msgWindowStart: number; // token-bucket window for all messages
+  msgCount: number;
+  editWindowStart: number; // token-bucket window for break/place
+  editCount: number;
+  lastChat: number; // wall-clock ms of the last accepted chat message
   // teacher stats (exported to CSV at game end)
   statQAsked: number;
   statQCorrect: number;
@@ -147,6 +174,15 @@ function randInt(min: number, max: number): number {
   return Math.floor(randFloat(min, max + 1));
 }
 
+// Integration tests (scripts/*.ts) drive the sim by teleporting a fake client onto a
+// zombie — a move no real client could make. This opt-in env var disables ONLY the
+// movement-continuity check so those scripts keep working; scripts/p0-hardening.ts runs
+// without it and asserts the check is live. Never set this on a classroom host.
+const TRUST_CLIENT_MOVEMENT = process.env.VOXEL_TEST_NO_SPEED_CHECK === '1';
+
+/** Minimum gap between rubber-band corrections to one client (ms). */
+const CORRECTION_MIN_INTERVAL_MS = 400;
+
 function sanitizeName(n: unknown): string {
   return String(n ?? '')
     .replace(/[^\w \-฀-๿]/g, '')
@@ -185,6 +221,7 @@ export class Room {
   // mid-wave question scheduling (questions fire DURING a wave now)
   private qPending = 0; // team questions still to fire this wave
   private qTimer = 0; // seconds until the next question fires
+  private noSurvivorTime = 0; // seconds this wave has had zero living players (soft-lock failsafe)
 
   constructor(code: string, seed: number, lanUrls: string[]) {
     this.code = code;
@@ -205,24 +242,61 @@ export class Room {
   }
 
   join(ws: WebSocket, wantHost: boolean, token: string): string {
-    // reconnect: a dropped client with this token is still in the room → reclaim its slot
+    // Reconnect: a slot with this token is still in the room → reclaim it, even if the
+    // server still believes the old socket is alive. There is NO ws heartbeat here, so a
+    // wifi drop or a closed laptop leaves a half-open socket reporting `connected: true`
+    // for as long as the OS TCP keep-alive takes (hours). Refusing the reattach in that
+    // window was worse than the identity risk it guarded against: the student silently
+    // got a brand-new slot (0 coins, starting loadout) and the phantom slot blocked the
+    // prep skip vote for the rest of the match. Tokens are per-tab random and never
+    // broadcast, so a classmate cannot guess one; we just retire the stale socket first.
     const existing = token ? this.findByToken(token) : undefined;
-    if (existing) return this.reattach(existing, ws, wantHost);
+    if (existing) {
+      if (existing.connected && existing.ws !== ws) {
+        try {
+          existing.ws.close();
+        } catch {
+          /* already gone */
+        }
+      }
+      return this.reattach(existing, ws, wantHost);
+    }
+
+    // Count only LIVE slots against the cap. Disconnected slots are reservations held for
+    // RECONNECT_GRACE_SEC; counting them let a connect→join→close loop fill the room with
+    // phantoms and lock every real student out with 'room-full'.
+    if (this.connectedCount() >= MAX_PLAYERS) {
+      // enforce the cap that has always been declared: one machine must not be able to
+      // open enough sockets to push every real student out of the snapshot/broadcast loop
+      safeSend(ws, encode({ t: 'error', reason: 'room-full' }));
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      return '';
+    }
 
     const id = 'p' + ++this.seq;
 
     // host role is STICKY: the first claimant keeps it. A later ?host=1 (e.g. a second
     // browser tab) joins as a normal player; the slot only reopens when the host leaves.
+    // A host slot whose socket is GONE counts as open, so a teacher whose browser crashed
+    // (losing its per-tab token) can reclaim the role instead of being demoted forever.
     let role: Role = 'player';
-    if (this.hostId === null && (wantHost || this.clients.size === 0)) {
+    if (this.hostSlotOpen() && (wantHost || this.clients.size === 0)) {
       role = 'host';
+      this.vacateHost();
       this.hostId = id;
     }
 
     const spawn = arenaSpawn(this.seq);
+    const now = Date.now();
     const client: Client = {
       id, ws, role,
-      token: token || id,
+      // never let two slots share a token: a duplicate would make `findByToken` (and so
+      // every future reconnect) ambiguous. A colliding claim just gets its own identity.
+      token: token && !existing ? token : id,
       name: role === 'host' ? 'Host' : '',
       skin: 'classic',
       joined: role === 'host',
@@ -233,8 +307,13 @@ export class Room {
       inv: cloneLoadout(),
       coins: 0,
       votedSkip: false,
-      ghost: false, ghostQ: null, ghostQNext: 0,
+      ghost: false, ghostQ: null, ghostQNext: 0, ghostQCount: 0,
       groundY: spawn.y, airborneTime: 0,
+      moveGraceUntil: now + MOVE_GRACE_SEC * 1000, // spawn teleport is legitimate
+      lastMoveAt: now, lastCorrectionAt: 0,
+      msgWindowStart: now, msgCount: 0,
+      editWindowStart: now, editCount: 0,
+      lastChat: 0,
       statQAsked: 0, statQCorrect: 0, statKills: 0, statDeaths: 0,
     };
     this.clients.set(id, client);
@@ -266,15 +345,61 @@ export class Room {
     return false;
   }
 
+  private connectedCount(): number {
+    let n = 0;
+    for (const c of this.clients.values()) if (c.connected) n++;
+    return n;
+  }
+
+  /** Can someone claim host right now?
+   *
+   *  NOT simply "the host's socket is down" — that would be a privilege-escalation hole:
+   *  a student reconnecting to `?host=1` in a loop would seize the teacher's role during
+   *  any one-second wifi blip or page refresh, gaining kick/end/pause, creative placement
+   *  and immortality, and permanently demoting the teacher to a player. The slot only
+   *  opens once the holder has been gone for HOST_ABANDON_SEC. */
+  private hostSlotOpen(): boolean {
+    if (this.hostId === null) return true;
+    const h = this.clients.get(this.hostId);
+    if (!h) return true;
+    if (h.connected) return false;
+    return Date.now() - h.disconnectedAt > HOST_ABANDON_SEC * 1000;
+  }
+
+  /** Release the host role from a stale slot so a new claimant can take it. Demotes the
+   *  abandoned slot to 'player' — otherwise a later reconnect would resurrect a second host. */
+  private vacateHost(): void {
+    if (this.hostId === null) return;
+    const prev = this.clients.get(this.hostId);
+    if (prev && !prev.connected) prev.role = 'player';
+    this.hostId = null;
+    // an abandoned host must never leave the room frozen for everyone else
+    if (this.paused) {
+      this.paused = false;
+      this.broadcast({ t: 'event', kind: 'paused', data: { paused: false } });
+    }
+  }
+
   /** A reconnecting socket reclaims an existing slot (keeps hp/inventory/position). */
-  private reattach(c: Client, ws: WebSocket, _wantHost: boolean): string {
+  private reattach(c: Client, ws: WebSocket, wantHost: boolean): string {
     c.ws = ws;
     c.connected = true;
     c.disconnectedAt = 0;
     c.airborneTime = 0;
     c.groundY = c.y;
-    // role is sticky: a reconnecting host reclaims its slot; a reconnecting player stays a player
+    c.moveGraceUntil = Date.now() + MOVE_GRACE_SEC * 1000; // resync teleport is legitimate
+    c.lastMoveAt = Date.now();
+    // role is sticky: a reconnecting host reclaims its slot; a reconnecting player stays a
+    // player — UNLESS it explicitly asks for host and nobody holds it (the teacher's tab
+    // crashed, its slot was demoted, and it is now reconnecting with ?host=1).
     if (c.role === 'host') this.hostId = c.id;
+    else if (wantHost && this.hostSlotOpen()) {
+      this.vacateHost();
+      c.role = 'host';
+      c.joined = true;
+      this.hostId = c.id;
+      console.log(`[room] host reclaimed by ${c.id}`);
+    }
     this.sendTo(c, {
       t: 'welcome',
       playerId: c.id,
@@ -292,41 +417,64 @@ export class Room {
 
   /** A socket closed. Keep a joined slot (host or player) during a live game so a
    *  reconnect can reclaim its id/role/hp/inventory; prune it after the grace window. */
-  leave(id: string): void {
+  leave(id: string, ws?: WebSocket): void {
     const c = this.clients.get(id);
     if (!c) return;
+    // Only the socket that currently OWNS the slot may close it. After a reconnect the
+    // old TCP connection can linger for tens of seconds; its late 'close' would otherwise
+    // knock the freshly-reconnected player offline — or, if it were the last one, wipe
+    // the whole room via resetToLobby().
+    if (ws && c.ws !== ws) return;
     if (c.joined && this.inGame()) {
       c.connected = false;
-      c.disconnectedAt = this.elapsed; // pruned after RECONNECT_GRACE_SEC if it never returns
+      c.disconnectedAt = Date.now(); // pruned after RECONNECT_GRACE_SEC if it never returns
     } else {
       this.clients.delete(id);
-      if (this.hostId === id) this.hostId = null;
+      if (this.hostId === id) this.vacateHost();
     }
     if (!this.hasConnectedClients()) this.resetToLobby(); // everyone really gone → fresh session
+    // NOTE: a paused room whose host just dropped is NOT unpaused here — the teacher is
+    // probably mid-reconnect, and instantly resuming the wave for the class would be worse
+    // than a short freeze. pruneStaleClients releases the role (and the pause) once the
+    // host has really been gone for HOST_ABANDON_SEC.
+    this.checkSkipVote(); // the leaver may have been the last hold-out on the prep skip vote
     this.broadcastLobby();
+  }
+
+  /** Per-client message token bucket. Returns false when the client is over its budget
+   *  (the message is dropped, not fatal) — one student must not be able to flood the
+   *  room's broadcast loop for everyone else. */
+  private rateOk(c: Client): boolean {
+    const now = Date.now();
+    if (now - c.msgWindowStart >= 1000) {
+      c.msgWindowStart = now;
+      c.msgCount = 0;
+    }
+    return ++c.msgCount <= MAX_MSGS_PER_SEC;
+  }
+
+  /** Separate, tighter bucket for world edits (break/place). */
+  private editRateOk(c: Client): boolean {
+    const now = Date.now();
+    if (now - c.editWindowStart >= 1000) {
+      c.editWindowStart = now;
+      c.editCount = 0;
+    }
+    return ++c.editCount <= MAX_EDITS_PER_SEC;
   }
 
   handle(id: string, msg: ClientMessage): void {
     const c = this.clients.get(id);
     if (!c) return;
+    if (!this.rateOk(c)) return;
     c.connected = true;
-    // while the host has paused, ignore world/combat/quiz intents (host controls + chat
-    // still flow). Quiz intents are blocked too, else a client could accept + answer and
-    // advance the round (respawning ghosts, awarding coins) while the game is paused.
+    // while the host has paused, ignore every intent that would ADVANCE the game (host
+    // controls + chat + ping still flow). An allow-list rather than a block-list: a new
+    // message type must be opted IN to running while paused, never silently exempt.
     if (this.paused) {
-      if (
-        msg.t === 'move' ||
-        msg.t === 'break' ||
-        msg.t === 'place' ||
-        msg.t === 'attack' ||
-        msg.t === 'useItem' ||
-        msg.t === 'pickupDrop' ||
-        msg.t === 'answer' ||
-        msg.t === 'acceptQuestion' ||
-        msg.t === 'declineQuestion'
-      ) {
-        return;
-      }
+      const allowedWhilePaused =
+        msg.t === 'join' || msg.t === 'chat' || msg.t === 'ping' || msg.t.startsWith('host:');
+      if (!allowedWhilePaused) return;
     }
     switch (msg.t) {
       case 'join': {
@@ -334,11 +482,21 @@ export class Room {
           this.sendTo(c, { t: 'error', reason: 'wrong-code' });
           return;
         }
+        const wasJoined = c.joined;
+        const prevName = c.name;
+        const prevSkin = c.skin;
         c.name = sanitizeName(msg.name) || `Player ${this.seq}`;
-        c.skin = typeof msg.skin === 'string' ? msg.skin : 'classic';
+        // the skin id is echoed to EVERY client in every lobby message — cap it so a
+        // replayed join can't amplify one student's payload across the whole room
+        c.skin = typeof msg.skin === 'string' ? msg.skin.slice(0, MAX_SKIN_ID_LEN) : 'classic';
         c.joined = true;
-        if (this.phase === 'build') this.resetSkipVotes(); // a new voter joined → restart the tally
-        this.broadcastLobby();
+        // only a genuinely NEW voter restarts the tally; otherwise replaying `join` would
+        // clear everyone's prep skip vote on demand
+        if (!wasJoined && this.phase === 'build') this.resetSkipVotes();
+        // `join` is the one player message that broadcasts to the WHOLE room, so a replay
+        // that changes nothing must not re-broadcast — else one client turns its message
+        // budget into a room-wide lobby flood.
+        if (!wasJoined || c.name !== prevName || c.skin !== prevSkin) this.broadcastLobby();
         if (this.phase !== 'lobby' && c.role === 'player') this.sendInventory(c);
         break;
       }
@@ -347,20 +505,19 @@ export class Room {
         // poison zombie targeting + the sword range check)
         if (!c.joined || !Array.isArray(msg.pos) || msg.pos.length < 3) return;
         if (!msg.pos.every(Number.isFinite) || !Number.isFinite(msg.yaw) || !Number.isFinite(msg.pitch)) return;
-        c.x = msg.pos[0]!;
-        c.y = msg.pos[1]!;
-        c.z = msg.pos[2]!;
+        if (!this.acceptMove(c, msg.pos[0]!, msg.pos[1]!, msg.pos[2]!)) return;
         c.yaw = msg.yaw;
         c.pitch = msg.pitch;
-        c.anim = typeof msg.anim === 'string' ? msg.anim : '';
+        c.anim = typeof msg.anim === 'string' ? msg.anim.slice(0, 16) : '';
         break;
       }
       case 'attack': {
         if (!c.joined || c.role === 'host' || this.phase !== 'wave' || c.hp <= 0) return;
+        if (!Number.isFinite(msg.targetId)) return;
         const ws = activeWeaponStats(c.inv);
         if (this.elapsed - c.lastAttack < ws.cooldownSec) return; // anti-spam: gate the swing rate
         c.lastAttack = this.elapsed;
-        const res = this.zombies.attack(msg.targetId, c.x, c.z, ws.damage, ws.knockback, ws.reach, c.id, (x, y, z, stage) =>
+        const res = this.zombies.attack(msg.targetId, c.x, c.y, c.z, ws.damage, ws.knockback, ws.reach, c.id, (x, y, z, stage) =>
           this.broadcastCrack(x, y, z, stage),
         );
         if (res === 'kill') {
@@ -373,6 +530,7 @@ export class Room {
       }
       case 'break': {
         if (!c.joined || c.ghost || !this.inGame()) return; // ghosts can't interact
+        if (!this.canEdit(c, msg.x, msg.y, msg.z)) return;
         // survival players may only break blocks players placed this match (never terrain);
         // the host (creative) can break anything breakable.
         const set = this.world.tryBreak(msg.x, msg.y, msg.z, c.role !== 'host');
@@ -381,6 +539,7 @@ export class Room {
       }
       case 'place': {
         if (!c.joined || c.ghost || !this.inGame()) return;
+        if (!this.canEdit(c, msg.x, msg.y, msg.z)) return;
         if (c.role === 'host') {
           const set = this.world.tryPlace(msg.x, msg.y, msg.z, msg.id); // host = creative: any placeable block, unlimited
           if (set) this.broadcast({ t: 'blockSet', ...set });
@@ -397,6 +556,8 @@ export class Room {
       }
       case 'useItem': {
         if (!c.joined || c.role === 'host' || c.ghost || !this.inGame()) return;
+        // explicit allow-list: the old `else` branch made ANY unknown value burn a repair kit
+        if (msg.item !== 'potion' && msg.item !== 'repairKit') return;
         this.useItem(c, msg.item);
         break;
       }
@@ -414,6 +575,7 @@ export class Room {
       }
       case 'pickupDrop': {
         if (!c.joined || c.role === 'host' || c.ghost) return;
+        if (!Number.isFinite(msg.dropId)) return;
         // weapon crates only grab if there's a free slot; everything else always collects
         const got = this.drops.collect(msg.dropId, c.x, c.y, c.z, pickupRadiusFor(c.inv), (contents) =>
           contents.kind === 'weapon' ? c.inv.weapons.length < MAX_WEAPON_SLOTS : true,
@@ -427,6 +589,9 @@ export class Room {
         break;
       }
       case 'shop':
+        // `{t:'shop'}` with no action used to throw inside handleShop and take the whole
+        // server down — validate the envelope before it is ever dereferenced
+        if (!msg.action || typeof msg.action !== 'object' || typeof (msg.action as { kind?: unknown }).kind !== 'string') return;
         this.handleShop(c, msg.action);
         break;
       case 'voteSkip': {
@@ -437,8 +602,17 @@ export class Room {
         break;
       }
       case 'chat': {
-        if (!c.joined) return;
-        this.broadcast({ t: 'chat', from: c.name, text: String(msg.text).slice(0, 200) });
+        if (!c.joined || typeof msg.text !== 'string') return;
+        // chat is the only player message that triggers a room-wide broadcast — throttle
+        // it on WALL-CLOCK time. `this.elapsed` freezes in lobby/ended and while paused,
+        // which are exactly the moments people chat most; using it would allow one message
+        // per client and then silently drop the rest forever.
+        const chatNow = Date.now();
+        if (chatNow - c.lastChat < CHAT_MIN_INTERVAL_SEC * 1000) return;
+        const text = msg.text.slice(0, 200).trim();
+        if (!text) return;
+        c.lastChat = chatNow;
+        this.broadcast({ t: 'chat', from: c.name, text });
         break;
       }
       case 'ping':
@@ -499,6 +673,8 @@ export class Room {
   }
 
   private startGame(): void {
+    this.paused = false; // a new game must never inherit a pause from the last one
+    this.noSurvivorTime = 0;
     this.baseHp = BASE_HP;
     this.zombies.reset();
     this.drops.clear();
@@ -513,6 +689,7 @@ export class Room {
       c.ghost = false; // a new game un-ghosts anyone who was dead when the last one ended
       c.ghostQ = null;
       c.ghostQNext = 0;
+      c.ghostQCount = 0;
       c.airborneTime = 0;
       c.groundY = c.y;
       c.statQAsked = 0;
@@ -553,13 +730,35 @@ export class Room {
   /** If every connected survival player has voted to skip prep, start the wave. */
   private checkSkipVote(): void {
     if (this.phase !== 'build') return;
+    // reachable from leave() and pruneStaleClients(), which both run OUTSIDE the paused
+    // gate in handle() — without this a departing player could start the wave for a class
+    // the teacher had deliberately frozen
+    if (this.paused) return;
     const { votes, needed } = this.skipTally();
     if (needed >= 1 && votes >= needed) this.startWave(); // unanimous (host not counted)
+  }
+
+  /** Any survival player still alive? Cheap, and (unlike aliveAskOrder) side-effect free —
+   *  this runs every wave tick, and rebuilding the ask rotation there would be wrong. */
+  private hasLivingPlayers(): boolean {
+    for (const c of this.clients.values()) {
+      if (c.joined && c.connected && c.role === 'player' && !c.ghost && c.hp > 0) return true;
+    }
+    return false;
+  }
+
+  /** Is anyone playing as a survival player at all (alive or ghost)? */
+  private hasSurvivalPlayers(): boolean {
+    for (const c of this.clients.values()) {
+      if (c.joined && c.connected && c.role === 'player') return true;
+    }
+    return false;
   }
 
   private startWave(): void {
     this.phase = 'wave';
     this.phaseTimer = -1;
+    this.noSurvivorTime = 0;
     this.question = null;
     const cfg = waveConfig(this.wave, this.difficulty);
     this.zombies.beginWave(cfg.count, cfg.hp, cfg.speed);
@@ -711,6 +910,9 @@ export class Room {
         continue;
       }
       if (this.elapsed < c.ghostQNext) continue;
+      // cap the bonus loop per death: uncapped it lets a dead student repair the base
+      // indefinitely (stalling the wave) and inflate the teacher's stats CSV
+      if (c.ghostQCount >= MAX_GHOST_QUESTIONS_PER_DEATH) continue;
       const q = this.bank.pick('easy');
       if (!q) {
         c.ghostQNext = this.elapsed + GHOST_QUESTION_COOLDOWN_SEC;
@@ -718,6 +920,7 @@ export class Room {
       }
       const qid = this.nextQid++;
       c.ghostQ = { qid, correct: q.correct, deadline: this.elapsed + GHOST_ANSWER_TIME_SEC };
+      c.ghostQCount++;
       c.statQAsked++;
       this.sendTo(c, {
         t: 'question',
@@ -738,6 +941,7 @@ export class Room {
       if (!c.ghost) continue;
       c.ghost = false;
       c.ghostQ = null;
+      c.ghostQCount = 0; // fresh bonus-question budget for the next death
       c.inv = cloneLoadout(); // death cost: lose all items/upgrades (coins are kept)
       c.hp = maxHpFor(c.inv); // back to base max (the +maxHP power-up was just lost)
       const sp = arenaSpawn(Number(c.id.replace(/\D/g, '')) || 1);
@@ -746,6 +950,7 @@ export class Room {
       c.z = sp.z;
       c.groundY = sp.y;
       c.airborneTime = 0;
+      c.moveGraceUntil = Date.now() + MOVE_GRACE_SEC * 1000; // the respawn teleport is ours, not a cheat
       this.sendTo(c, { t: 'correction', pos: [sp.x, sp.y, sp.z] });
       if (c.connected) this.sendInventory(c);
       this.broadcast({ t: 'event', kind: 'respawn', data: { id: c.id } });
@@ -785,14 +990,21 @@ export class Room {
   }
 
   private endGame(victory: boolean): void {
+    if (this.phase === 'ended') return; // idempotent: a second call would re-broadcast + rewrite the CSV
     this.phase = 'ended';
+    this.paused = false;
     this.phaseTimer = -1;
     this.zombies.reset();
     this.drops.clear();
     this.question = null;
+    for (const c of this.clients.values()) c.ghostQ = null; // no answering after the CSV is written
     const statsFile = this.writeStatsCsv(victory); // teacher-facing per-player results
     this.broadcast({ t: 'gameOver', stats: { victory, wave: this.wave, statsFile: statsFile ?? undefined } });
     this.broadcastLobby();
+    // tick() stops broadcasting snapshots in the 'ended' phase, so send one final frame —
+    // otherwise a game ended while paused leaves every client stuck behind the PAUSED
+    // overlay with input gated, because `paused` only reaches them via a snapshot.
+    this.broadcastSnapshot();
   }
 
   /** Write per-player results to a CSV next to the host (exe). Returns the path, or null. */
@@ -826,6 +1038,7 @@ export class Room {
     this.wave = 0;
     this.phaseTimer = -1;
     this.paused = false;
+    this.noSurvivorTime = 0;
     this.baseHp = BASE_HP;
     this.zombies.reset();
     this.drops.clear();
@@ -837,18 +1050,30 @@ export class Room {
     this.hostId = null;
   }
 
-  /** Remove players who dropped and never reconnected within the grace window. */
+  /** Remove players who dropped and never reconnected within the grace window.
+   *  Uses WALL-CLOCK time, not `elapsed`: sim time stops while the host has the game
+   *  paused, and a paused room whose host then drops must still expire that slot —
+   *  otherwise nothing can ever unpause and the room is bricked for the whole class. */
   private pruneStaleClients(): void {
+    const now = Date.now();
     let changed = false;
     for (const c of [...this.clients.values()]) {
-      if (!c.connected && this.elapsed - c.disconnectedAt > RECONNECT_GRACE_SEC) {
+      if (!c.connected && now - c.disconnectedAt > RECONNECT_GRACE_SEC * 1000) {
         this.clients.delete(c.id);
-        if (this.hostId === c.id) this.hostId = null;
+        if (this.hostId === c.id) this.vacateHost();
         changed = true;
       }
     }
+    // a host that has been gone a while (but is still inside the reconnect grace) must
+    // not hold the room frozen or block another teacher from taking over
+    const host = this.hostId !== null ? this.clients.get(this.hostId) : undefined;
+    if (host && !host.connected && now - host.disconnectedAt > HOST_ABANDON_SEC * 1000) {
+      this.vacateHost();
+      changed = true;
+    }
     if (changed) {
       if (!this.hasConnectedClients()) this.resetToLobby();
+      else this.checkSkipVote(); // a pruned voter may complete the prep skip tally
       this.broadcastLobby();
     }
   }
@@ -865,6 +1090,16 @@ export class Room {
     this.qPending = 0;
     this.zombies.reset();
     this.advanceRound();
+  }
+
+  /** Unstick a wave nobody can finish, WITHOUT crediting it. Deliberately not endWave():
+   *  that runs advanceRound → wave++ → on MAX_WAVE it declares VICTORY, so a wiped-out
+   *  class could be handed a win (and a victory stats CSV) by a timeout. */
+  private abandonWave(): void {
+    this.question = null;
+    this.qPending = 0;
+    this.zombies.reset();
+    this.enterBuild(); // replay the same wave after the next prep; ghosts respawn there
   }
 
   /** Fair-rotation order of the players who may be OFFERED the team question:
@@ -888,7 +1123,7 @@ export class Room {
       c.hp = Math.min(maxHp, c.hp + POTION_HEAL);
       this.sendInventory(c);
       this.broadcast({ t: 'event', kind: 'heal', data: { by: c.id } });
-    } else {
+    } else if (item === 'repairKit') {
       if (c.inv.repairKits <= 0 || this.baseHp >= BASE_HP) return;
       c.inv.repairKits--;
       this.baseHp = Math.min(BASE_HP, this.baseHp + REPAIR_KIT_HP);
@@ -902,10 +1137,19 @@ export class Room {
     if (!c.joined || c.role === 'host' || c.ghost || !this.inGame()) return;
     const inv = c.inv;
 
+    /** A real, in-range weapon slot index. `inv.weapons[action.slot]` used to be guarded
+     *  only by a truthiness test, so a string key like 'length' returned a non-weapon that
+     *  later threw (or was dropped as a crate that crashed whoever picked it up). */
+    const slotOf = (a: ShopAction): number => {
+      const s = (a as { slot?: unknown }).slot;
+      return Number.isInteger(s) && (s as number) >= 0 && (s as number) < inv.weapons.length ? (s as number) : -1;
+    };
+
     // switching the equipped weapon is allowed mid-fight (no purchase)
     if (action.kind === 'setActiveWeapon') {
-      if (action.slot >= 0 && action.slot < inv.weapons.length) {
-        inv.activeWeapon = action.slot;
+      const slot = slotOf(action);
+      if (slot >= 0) {
+        inv.activeWeapon = slot;
         this.sendInventory(c);
       }
       return;
@@ -929,30 +1173,36 @@ export class Room {
       case 'buyWeapon': {
         if (!has(WEAPONS, action.weapon)) return; // reject prototype-chain keys ("__proto__" etc.)
         if (inv.weapons.length >= MAX_WEAPON_SLOTS) return deny('slots-full');
-        if (!pay(weaponBuyCost(action.weapon))) return;
-        addWeapon(inv, { type: action.weapon, level: 1 });
+        const cost = weaponBuyCost(action.weapon);
+        if (!pay(cost)) return;
+        // record the spend so the sell refund can't exceed it (free airdrop levels refund 0)
+        addWeapon(inv, { type: action.weapon, level: 1, paid: cost });
         inv.activeWeapon = inv.weapons.length - 1; // equip what you just bought
         break;
       }
       case 'upgradeWeapon': {
-        const w = inv.weapons[action.slot];
-        if (!w) return;
-        if (!pay(weaponUpgradeCost(w))) return;
+        const slot = slotOf(action);
+        if (slot < 0) return;
+        const w = inv.weapons[slot]!;
+        const cost = weaponUpgradeCost(w);
+        if (!pay(cost)) return;
         w.level += 1;
+        w.paid = (w.paid ?? 0) + cost;
         break;
       }
       case 'sellWeapon': {
-        const w = inv.weapons[action.slot];
-        if (!w) return;
-        c.coins += weaponSellRefund(w);
-        inv.weapons.splice(action.slot, 1);
+        const slot = slotOf(action);
+        if (slot < 0) return;
+        c.coins += weaponSellRefund(inv.weapons[slot]!);
+        inv.weapons.splice(slot, 1);
         if (inv.activeWeapon >= inv.weapons.length) inv.activeWeapon = Math.max(0, inv.weapons.length - 1);
         break;
       }
       case 'dropWeapon': {
-        const w = inv.weapons[action.slot];
-        if (!w) return;
-        inv.weapons.splice(action.slot, 1);
+        const slot = slotOf(action);
+        if (slot < 0) return;
+        const w = inv.weapons[slot]!;
+        inv.weapons.splice(slot, 1);
         if (inv.activeWeapon >= inv.weapons.length) inv.activeWeapon = Math.max(0, inv.weapons.length - 1);
         this.drops.spawnWeapon(c.x, c.z, w); // a teammate can grab the crate
         this.broadcast({ t: 'event', kind: 'weaponDropped', data: { by: c.id } });
@@ -1018,9 +1268,33 @@ export class Room {
         (x, y, z) => this.zombieBreakBlock(x, y, z),
         (x, y, z, stage) => this.broadcastCrack(x, y, z, stage),
       );
+      // zombies.step can destroy the base → endGame() flips the phase to 'ended' underneath
+      // us. Without this re-check the tail below still ran endWave → advanceRound →
+      // enterBuild, resurrecting a room whose base is at 0 and whose Start button is dead.
+      if (this.phase !== 'wave') return;
       this.offerGhostQuestions(); // dead players answer bonus questions to repair the base
       this.stepQuestions(dt); // mid-wave team questions: schedule + drive the offer/answer flow
-      if (this.zombies.cleared) this.endWave(); // wave done → next prep (ghosts respawn there)
+      if (this.phase !== 'wave') return; // a question resolution may have ended the game too
+      if (this.zombies.cleared) {
+        this.endWave(); // wave done → next prep (ghosts respawn there)
+        return;
+      }
+      // A team wipe should end in DEFEAT (zombies grind the base down) — that path is
+      // finite now that ghost repair is capped, so we deliberately do NOT cut the wave
+      // short here. This is only a last-resort unstick for a wave where nothing can
+      // damage the base either; see NO_SURVIVOR_WAVE_TIMEOUT_SEC.
+      // (gated on the room actually HAVING survival players: a teacher testing alone has
+      // no living players by definition, and must not have their waves auto-advanced)
+      if (this.hasSurvivalPlayers() && !this.hasLivingPlayers()) {
+        this.noSurvivorTime += dt;
+        if (this.noSurvivorTime >= NO_SURVIVOR_WAVE_TIMEOUT_SEC) {
+          this.noSurvivorTime = 0;
+          this.broadcast({ t: 'event', kind: 'waveAbandoned', data: { wave: this.wave } });
+          this.abandonWave();
+        }
+      } else {
+        this.noSurvivorTime = 0;
+      }
     }
   }
 
@@ -1104,10 +1378,88 @@ export class Room {
       // death → ghost spectator until the wave ends (no instant respawn)
       c.ghost = true;
       c.ghostQ = null;
+      c.ghostQCount = 0; // fresh bonus-question budget for this death
       c.ghostQNext = this.elapsed + 1.5; // first bonus question shortly after death
       c.statDeaths++;
       this.broadcast({ t: 'event', kind: 'death', data: { id: pid } });
     }
+  }
+
+  /** Validate a client-reported position before it becomes authoritative.
+   *
+   *  This is the umbrella anti-cheat: every downstream range test (zombie targeting, melee
+   *  reach, crate pickup, anti-fly's own "am I grounded" sample) reads these coordinates,
+   *  so trusting them verbatim gave teleport, teleport-attack, crate vacuuming, standing
+   *  outside the arena where zombies can't reach, and a trivial anti-fly bypass (interleave
+   *  one fake grounded position and `airborneTime` resets forever).
+   *
+   *  Rejected moves rubber-band: we keep the last accepted position and send a correction,
+   *  rather than silently dropping the packet and letting the client desync.
+   *  Returns true when the new position was accepted. */
+  private acceptMove(c: Client, x: number, y: number, z: number): boolean {
+    // Exempt: the host (a trusted creative camera that already has kick/end/pause powers)
+    // and ghosts (dead spectators fly at 14 × 2.2 = 30.8 blocks/sec and cannot break,
+    // place, attack or pick anything up — budgeting them would only punish the dead).
+    if (c.role === 'host' || c.ghost || TRUST_CLIENT_MOVEMENT) {
+      c.x = x;
+      c.y = y;
+      c.z = z;
+      return true;
+    }
+    const now = Date.now();
+    const bad = !inArena(x, z) || y < -4 || y > ARENA_TOP + 8;
+    let tooFar = false;
+    if (!bad && now >= c.moveGraceUntil) {
+      // budget = how far the fastest legal player could have travelled since the last
+      // accepted move, plus a flat allowance for lag spikes and knockback impulses.
+      // NOTE the budget necessarily GROWS with the gap since the last move — a client
+      // silent for 2s really could be 19 blocks away, so we cannot demand more. A cheater
+      // who deliberately paces their packets therefore still gets ~36 blocks per 2s hop
+      // (dt is clamped at 2). That caps average cheating speed at ~2× legitimate, versus
+      // the unlimited teleport this replaces; closing it fully needs server-side movement
+      // simulation, which is out of scope here.
+      // Axes are budgeted SEPARATELY: falling reaches 55 blocks/sec (Controller.TERMINAL),
+      // so folding Y into one horizontal-speed test would rubber-band anyone who fell off
+      // the wall during a lag spike. Upward keeps the tight budget, so no teleport up.
+      const dt = Math.min(2, Math.max(0, (now - c.lastMoveAt) / 1000));
+      const dy = y - c.y;
+      const horiz = Math.hypot(x - c.x, z - c.z);
+      const hBudget = MAX_MOVE_SPEED * dt + MOVE_TOLERANCE_BLOCKS;
+      const vBudget = (dy < 0 ? MAX_FALL_SPEED : MAX_MOVE_SPEED) * dt + MOVE_TOLERANCE_BLOCKS;
+      tooFar = horiz > hBudget || Math.abs(dy) > vBudget;
+    }
+    if (bad || tooFar) {
+      // Deliberately DO NOT open a grace window here. The grace exists for teleports the
+      // SERVER performs (spawn, respawn, anti-fly yank) — arming it when we catch a bad
+      // move would make the check self-disarming: send one rejected move, then any
+      // position at all is accepted for the next 1.5 s. Only throttle the correction so a
+      // spamming client can't make us flood its socket.
+      if (now - c.lastCorrectionAt >= CORRECTION_MIN_INTERVAL_MS) {
+        c.lastCorrectionAt = now;
+        this.sendTo(c, { t: 'correction', pos: [c.x, c.y, c.z] });
+      }
+      c.lastMoveAt = now;
+      return false;
+    }
+    c.x = x;
+    c.y = y;
+    c.z = z;
+    c.lastMoveAt = now;
+    return true;
+  }
+
+  /** May this client edit the block at (x,y,z) right now? Enforces integer cells, the
+   *  interaction reach (previously absent: anyone could dig or build anywhere in the
+   *  arena from anywhere, e.g. wall a teammate in from across the map) and an edit rate
+   *  cap. The host is exempt from reach — it is a trusted flying creative camera. */
+  private canEdit(c: Client, x: number, y: number, z: number): boolean {
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(z)) return false;
+    if (!this.editRateOk(c)) return false;
+    if (c.role === 'host') return true;
+    const dx = x + 0.5 - c.x;
+    const dy = y + 0.5 - (c.y + PLAYER_EYE_HEIGHT); // same origin the client raycasts from
+    const dz = z + 0.5 - c.z;
+    return dx * dx + dy * dy + dz * dz <= MAX_EDIT_REACH * MAX_EDIT_REACH;
   }
 
   /** Server-side anti-fly: a survival player who stays airborne and high for too long
@@ -1123,6 +1475,7 @@ export class Room {
         if (c.airborneTime > FLY_GRACE_SEC && c.y - c.groundY > FLY_MAX_RISE) {
           c.y = c.groundY;
           c.airborneTime = 0;
+          c.moveGraceUntil = Date.now() + MOVE_GRACE_SEC * 1000; // our own teleport down
           this.sendTo(c, { t: 'correction', pos: [c.x, c.groundY, c.z] });
           this.broadcast({ t: 'event', kind: 'antifly', data: { id: c.id } });
         }
