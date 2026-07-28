@@ -9,7 +9,7 @@
 // Rendering and world mutation stay outside: this owns timing only, and reports what
 // happened through callbacks, so it can be reasoned about (and tested) on its own.
 
-import { breakTimeSeconds, crackStageFor, isUnbreakable } from '../../shared/mining';
+import { breakTimeWith, crackStageFor, isUnbreakable } from '../../shared/mining';
 
 /** Creative re-break cadence while the button is held (Minecraft's blockHitDelay, 5 ticks). */
 export const CREATIVE_REPEAT_SEC = 0.25;
@@ -40,6 +40,8 @@ export class Mining {
   /** 0..1 through the current block; 0 when not mining. Read by the debug HUD. */
   progress = 0;
   private target: MiningCell | null = null;
+  /** item id in hand when the current dig started; swapping tools restarts progress */
+  private tool: number | null = null;
   private stage = 0;
   private feedbackTimer = 0;
   private repeatCooldown = 0;
@@ -56,7 +58,7 @@ export class Mining {
    * @param cell    the block under the crosshair (null if none / out of reach)
    * @param instant creative: break immediately on press, then repeat on a fixed delay
    */
-  update(dt: number, held: boolean, cell: MiningCell | null, instant: boolean): void {
+  update(dt: number, held: boolean, cell: MiningCell | null, instant: boolean, tool: number | null = null): void {
     if (this.repeatCooldown > 0) this.repeatCooldown -= dt;
 
     if (!held || !cell || isUnbreakable(cell.id)) {
@@ -73,15 +75,17 @@ export class Mining {
       return;
     }
 
-    // survival: a new target restarts from zero (Minecraft keeps no per-block memory)
-    if (!sameCell(this.target, cell)) {
+    // survival: a new target restarts from zero (Minecraft keeps no per-block memory).
+    // Swapping the held item restarts too — the remaining time just changed underneath us.
+    if (!sameCell(this.target, cell) || this.tool !== tool) {
       this.clearCrack();
       this.target = { ...cell };
+      this.tool = tool;
       this.progress = 0;
       this.feedbackTimer = 0;
     }
 
-    const total = breakTimeSeconds(cell.id);
+    const total = breakTimeWith(tool, cell.id);
     if (total <= 0) {
       // hardness 0 (plants): breaks the instant it is touched
       this.cb.onBreak(cell);
@@ -113,6 +117,7 @@ export class Mining {
   stop(): void {
     this.clearCrack();
     this.target = null;
+    this.tool = null;
     this.progress = 0;
     this.feedbackTimer = 0;
   }

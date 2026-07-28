@@ -37,9 +37,12 @@ import { HostileMobs } from './entities/HostileMobs';
 import { HostileRenderer } from './entities/HostileRenderer';
 import { HOSTILE_CAP_DESKTOP, HOSTILE_CAP_MOBILE, PLAYER_ATTACK_COOLDOWN_SEC, PLAYER_ATTACK_REACH, PLAYER_FIST_DAMAGE, PLAYER_KNOCKBACK, dropsForMob } from '../shared/mobs';
 import { dropsFor } from '../shared/items';
-import { addItem, consumeSelected, deserializeInventory, roomFor, serializeInventory, takeFromSlot } from '../shared/inventory';
-import { blockForItem, itemIdByName, itemName, type ItemStack } from '../shared/items';
+import { addItem, addStack, consumeSelected, deserializeInventory, heldStack, serializeInventory, takeFromSlot } from '../shared/inventory';
+import { createCrafting } from '../shared/crafting';
+import { blockForItem, damageStack, isDamageable, itemIdByName, itemName, makeStack, type ItemId, type ItemStack } from '../shared/items';
+import { attackDamage, durabilityForBreak, durabilityForHit } from '../shared/tools';
 import { lightLevelText, needsSupport } from '../shared/lightRules';
+import { breakTimeWith } from '../shared/mining';
 import { SurvivalInventory } from './ui/SurvivalInventory';
 import { HealthHUD } from './ui/HealthHUD';
 import { DeathScreen } from './ui/DeathScreen';
@@ -443,8 +446,9 @@ async function main(): Promise<void> {
   const syncSurvivalHotbar = (): void => {
     for (let i = 0; i < 9; i++) {
       const s = survivalInv.slots[i];
-      const block = s ? blockForItem(s.item) : null;
-      hotbar.setStack(i, block ?? Block.Air, s?.count ?? 0);
+      // setStack cannot show a tool (it takes a Block); setSurvivalStack draws the item
+      hotbar.setStack(i, (s ? blockForItem(s.item) : null) ?? Block.Air, s?.count ?? 0);
+      hotbar.setSurvivalStack(i, s ?? null);
     }
   };
   /** Throw a stack into the world in front of the player's eyes. */
@@ -452,7 +456,10 @@ async function main(): Promise<void> {
     if (stack.count <= 0) return;
     itemDrops.spawn(eye.x + dir.x * 0.6, eye.y - 0.2, eye.z + dir.z * 0.6, { ...stack }, { x: dir.x, y: dir.y * 0.4, z: dir.z });
   };
-  const survivalInventory = new SurvivalInventory(app, atlas, survivalInv, {
+  /** The 2x2 crafting grid. Transient: never persisted, always emptied back into the
+   *  inventory when the screen closes (see returnCraftingGrid). */
+  const crafting = createCrafting(2, 2);
+  const survivalInventory = new SurvivalInventory(app, atlas, survivalInv, crafting, {
     onChange: () => {
       syncSurvivalHotbar();
       persistInventory();
@@ -1102,8 +1109,26 @@ async function main(): Promise<void> {
   /** Single-player survival? (co-op has its own server-authoritative rules.) */
   const survivalLocal = (): boolean => !net && save.getSettings().gamemode === 'survival';
 
+  /** The item actually in hand. Read from the survival slots, NEVER from the hotbar —
+   *  the hotbar stores block ids and cannot represent a tool. */
+  const heldItem = (): ItemId | null => (survivalLocal() ? (heldStack(survivalInv)?.item ?? null) : null);
+
+  /** Spend tool durability; clears the slot and plays a snap when it breaks. */
+  const wearHeld = (uses: number): void => {
+    if (uses <= 0 || !survivalLocal()) return;
+    const stack = heldStack(survivalInv);
+    if (!stack || !isDamageable(stack.item)) return;
+    if (damageStack(stack, uses)) {
+      survivalInv.slots[survivalInv.selected] = null;
+      audio.break(); // the tool snapped
+    }
+    syncSurvivalHotbar();
+    persistInventory();
+    if (panel === 'inventory') survivalInventory.refresh();
+  };
+
   /** Destroy a block in single-player. The one funnel: world → save → re-mesh → FX → drops. */
-  const completeBreak = (x: number, y: number, z: number, id: number): void => {
+  const completeBreak = (x: number, y: number, z: number, id: number, tool: ItemId | null = null): void => {
     if (id === Block.Air || id === Block.Bedrock) return;
     if (!world.setBlock(x, y, z, Block.Air)) return;
     save.recordEdit(x, y, z, Block.Air);
@@ -1113,9 +1138,11 @@ async function main(): Promise<void> {
     audio.break();
     // creative destroys blocks outright; only survival leaves something to pick up
     if (survivalLocal()) {
-      for (const stack of dropsFor(id as Block)) {
+      // the harvest gate lives in dropsFor: the wrong tool means no drop at all
+      for (const stack of dropsFor(id as Block, tool)) {
         itemDrops.spawn(x + 0.5, y + 0.25, z + 0.5, { ...stack });
       }
+      wearHeld(durabilityForBreak(tool, breakTimeWith(tool, id) <= 0));
     }
     // one-step cascade: anything that needed this block as support pops off too
     const above = world.getBlock(x, y + 1, z);
@@ -1130,7 +1157,7 @@ async function main(): Promise<void> {
       particles.burst(x, y, z, id, 2); // a couple of dust flecks, not a full shatter
       audio.break();
     },
-    onBreak: (cell) => completeBreak(cell.x, cell.y, cell.z, cell.id),
+    onBreak: (cell) => completeBreak(cell.x, cell.y, cell.z, cell.id, heldItem()),
   });
   // TouchControls re-fires onAttack every ~0.22s while the button is held; treat a recent
   // fire as "still holding" so mobile drives the same state machine as a held mouse button.
@@ -1554,11 +1581,10 @@ async function main(): Promise<void> {
       // `collect` returns how many were ACCEPTED — a full inventory leaves the remainder
       // on the floor instead of eating it.
       itemDrops.update(dt, player.position.x, player.position.y, player.position.z, (stack) => {
-        const room = roomFor(survivalInv, stack.item);
-        if (room <= 0) return 0;
-        const want = Math.min(room, stack.count);
-        const leftover = addItem(survivalInv, stack.item, want);
-        const taken = want - leftover;
+        // addStack, not addItem: a tool carries its wear and addItem cannot express that
+        const before = stack.count;
+        const left = addStack(survivalInv, makeStack(stack.item, stack.count));
+        const taken = before - (left?.count ?? 0);
         if (taken > 0) {
           audio.place(); // MC uses a pop; the place blip is the closest we have
           syncSurvivalHotbar();
@@ -1644,10 +1670,18 @@ async function main(): Promise<void> {
           attackCooldown = PLAYER_ATTACK_COOLDOWN_SEC;
           swingingAtMob = true;
           mining.stop(); // abandon any dig in progress — you are swinging at something else
-          const res = hostiles.hit(target, PLAYER_FIST_DAMAGE, player.position.x, player.position.z, PLAYER_KNOCKBACK);
+          const weapon = heldItem();
+          const res = hostiles.hit(
+            target,
+            attackDamage(weapon, PLAYER_FIST_DAMAGE),
+            player.position.x,
+            player.position.z,
+            PLAYER_KNOCKBACK,
+          );
           if (res !== 'miss') {
             audio.break();
             triggerSwing();
+            wearHeld(durabilityForHit(weapon));
           }
         }
       }
@@ -1656,7 +1690,7 @@ async function main(): Promise<void> {
         active && currentHit
           ? { x: currentHit.x, y: currentHit.y, z: currentHit.z, id: world.getBlock(currentHit.x, currentHit.y, currentHit.z) }
           : null;
-      mining.update(dt, active && attackHeld() && !swingingAtMob, cell, !survivalLocal());
+      mining.update(dt, active && attackHeld() && !swingingAtMob, cell, !survivalLocal(), heldItem());
       blockCracks.update(performance.now()); // expire decals the mining loop stopped refreshing
       if (active && input.isMouseDown(2)) {
         placeRepeat -= dt;

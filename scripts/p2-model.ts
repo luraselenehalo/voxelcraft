@@ -11,6 +11,7 @@ import { BLOCK_CRACK_STAGES } from '../src/shared/gameRules';
 import { breakTimeSeconds, crackStageFor, isUnbreakable } from '../src/shared/mining';
 import { Mining } from '../src/client/player/Mining';
 import { blockForItem, dropsFor, itemForBlock, itemIdByName, maxStack, type ItemStack } from '../src/shared/items';
+import { toolItemId } from '../src/shared/tools';
 import {
   addItem,
   clickSlot,
@@ -85,10 +86,13 @@ function main(): void {
   console.log('\n[3] items');
   check(blockForItem(itemForBlock(Block.Planks)) === Block.Planks, 'block → item → block round-trips');
   check(blockForItem(0) === null && blockForItem(99999) === null, 'air and unknown ids are not placeable');
-  check(dropsFor(Block.Stone)[0]!.item === Block.Cobblestone, 'stone drops cobblestone');
-  check(dropsFor(Block.Grass)[0]!.item === Block.Dirt, 'grass drops dirt');
+  // P4 gated drops on the held tool: stone needs a pickaxe or it yields nothing at all
+  const pick = toolItemId('pickaxe', 'wood');
+  check(dropsFor(Block.Stone, pick)[0]!.item === Block.Cobblestone, 'stone drops cobblestone WITH a pickaxe');
+  check(dropsFor(Block.Stone).length === 0, 'and nothing at all without one');
+  check(dropsFor(Block.Grass)[0]!.item === Block.Dirt, 'grass drops dirt bare-handed');
   check(dropsFor(Block.Leaves).length === 0, 'leaves drop nothing');
-  check(dropsFor(Block.Bedrock).length === 0, 'bedrock drops nothing');
+  check(dropsFor(Block.Bedrock, pick).length === 0, 'bedrock drops nothing even with a tool');
   check(itemIdByName('Stone Bricks') === Block.StoneBricks, 'lookup by display name');
   check(itemIdByName('stonebricks') === Block.StoneBricks, 'lookup ignores case and spacing');
   check(itemIdByName('nonsense') === null, 'unknown name → null');
@@ -208,21 +212,31 @@ function main(): void {
       onFeedback: (x, y, z, id) => evs.push({ kind: 'feedback', x, y, z, n: id }),
       onBreak: (c) => evs.push({ kind: 'break', x: c.x, y: c.y, z: c.z, n: c.id }),
     });
+  // P4: timings now depend on the held tool. Stone is 1.15 s with a wooden pickaxe and
+  // 7.5 s bare-handed (the wrong-tool penalty), so the tool is part of every case here.
+  const PICK = toolItemId('pickaxe', 'wood');
   const cellAt = (x: number, id: Block) => ({ x, y: 0, z: 0, id });
-  const run = (m: Mining, seconds: number, held: boolean, cell: ReturnType<typeof cellAt> | null, instant = false): void => {
+  const run = (
+    m: Mining,
+    seconds: number,
+    held: boolean,
+    cell: ReturnType<typeof cellAt> | null,
+    instant = false,
+    tool: number | null = PICK,
+  ): void => {
     const step = 1 / 60;
-    for (let t = 0; t < seconds; t += step) m.update(step, held, cell, instant);
+    for (let t = 0; t < seconds; t += step) m.update(step, held, cell, instant, tool);
   };
   const breaks = (): Ev[] => evs.filter((e) => e.kind === 'break');
 
-  // survival: stone takes 2.25s and breaks exactly once
+  // survival: stone takes 1.15 s with a wooden pickaxe and breaks exactly once
   evs.length = 0;
   let m = mk();
   const stone = cellAt(0, Block.Stone);
-  run(m, 1.0, true, stone);
-  check(breaks().length === 0 && m.progress > 0.3 && m.progress < 0.6, `1s into a 2.25s block: no break, progress ${m.progress.toFixed(2)}`);
+  run(m, 0.5, true, stone);
+  check(breaks().length === 0 && m.progress > 0.3 && m.progress < 0.6, `0.5s into a 1.15s block: no break, progress ${m.progress.toFixed(2)}`);
   check(evs.some((e) => e.kind === 'stage' && e.n > 0), 'crack stages are emitted while mining');
-  run(m, 1.5, true, stone);
+  run(m, 0.8, true, stone);
   // NB: this fake world never removes the block, so the machine legitimately starts
   // digging the same cell again — what matters is that it broke ONCE and restarted from
   // zero rather than staying at progress >= 1 and breaking every frame after.
@@ -231,22 +245,37 @@ function main(): void {
   const brk = breaks()[0]!;
   check(brk.x === 0 && brk.n === Block.Stone, 'the break reports the right cell and block id');
 
+  // the same block bare-handed is the 7.5 s penalty, and yields nothing (see section 3)
+  evs.length = 0;
+  m = mk();
+  run(m, 2.0, true, stone, false, null);
+  check(breaks().length === 0, 'two seconds of PUNCHING stone does not break it');
+  check(m.progress > 0.2 && m.progress < 0.35, `bare hands are ~6.5x slower (progress ${m.progress.toFixed(2)})`);
+
+  // swapping tools mid-dig restarts progress: the remaining time just changed
+  evs.length = 0;
+  m = mk();
+  run(m, 0.5, true, stone, false, PICK);
+  const beforeSwap = m.progress;
+  run(m, 1 / 60, true, stone, false, toolItemId('pickaxe', 'stone'));
+  check(beforeSwap > 0.3 && m.progress < 0.1, 'changing the held tool restarts the dig');
+
   // releasing the button resets progress
   evs.length = 0;
   m = mk();
-  run(m, 1.0, true, stone);
+  run(m, 0.5, true, stone);
   const held1 = m.progress;
   m.update(1 / 60, false, stone); // released
   check(held1 > 0 && m.progress === 0, 'releasing the button resets progress to zero');
   check(evs.some((e) => e.kind === 'stage' && e.n === 0), 'and clears the crack decal');
-  run(m, 1.0, true, stone);
-  check(breaks().length === 0, 'progress genuinely restarts — 1s + 1s does not break a 2.25s block');
+  run(m, 0.5, true, stone);
+  check(breaks().length === 0, 'progress genuinely restarts — 0.5s + 0.5s does not break a 1.15s block');
 
   // moving the crosshair to another block resets too
   evs.length = 0;
   m = mk();
-  run(m, 1.5, true, stone);
-  run(m, 0.5, true, cellAt(5, Block.Stone)); // different cell
+  run(m, 0.8, true, stone);
+  run(m, 0.3, true, cellAt(5, Block.Stone)); // different cell
   check(breaks().length === 0, 'switching target restarts from zero');
   check(evs.some((e) => e.kind === 'stage' && e.n === 0 && e.x === 0), 'the abandoned cell has its decal cleared');
 

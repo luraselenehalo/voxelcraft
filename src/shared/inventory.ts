@@ -11,9 +11,15 @@ export const HOTBAR_SIZE = 9;
 export const MAIN_SIZE = 27;
 export const INVENTORY_SIZE = HOTBAR_SIZE + MAIN_SIZE;
 
-/** Slots 0..8 are the hotbar, 9..35 the main grid. null = empty. */
-export interface InventoryState {
+/** Anything with a flat slot array — the inventory itself, or the crafting grid. The
+ *  click helpers work on either, so the crafting grid gets Minecraft's exact pointer
+ *  behaviour without a second implementation. */
+export interface SlotHolder {
   slots: (ItemStack | null)[];
+}
+
+/** Slots 0..8 are the hotbar, 9..35 the main grid. null = empty. */
+export interface InventoryState extends SlotHolder {
   /** selected hotbar index (0..8) */
   selected: number;
 }
@@ -98,7 +104,7 @@ export function countOf(inv: InventoryState, item: ItemId): number {
 }
 
 /** Remove up to `n` from a slot and return what came out (null if the slot was empty). */
-export function takeFromSlot(inv: InventoryState, i: number, n: number): ItemStack | null {
+export function takeFromSlot(inv: SlotHolder, i: number, n: number): ItemStack | null {
   const s = inv.slots[i];
   if (!s || n <= 0) return null;
   const take = Math.min(s.count, Math.floor(n));
@@ -121,7 +127,7 @@ export function consumeSelected(inv: InventoryState): boolean {
  *  - carrying, different item → swap
  * Returns the new carry.
  */
-export function clickSlot(inv: InventoryState, i: number, carry: ItemStack | null): ItemStack | null {
+export function clickSlot(inv: SlotHolder, i: number, carry: ItemStack | null): ItemStack | null {
   const slot = inv.slots[i] ?? null;
   if (!carry) {
     inv.slots[i] = null;
@@ -146,7 +152,7 @@ export function clickSlot(inv: InventoryState, i: number, carry: ItemStack | nul
  * Right-click a slot: with an empty hand take half (rounded up); while carrying, drop a
  * single item into the slot.
  */
-export function rightClickSlot(inv: InventoryState, i: number, carry: ItemStack | null): ItemStack | null {
+export function rightClickSlot(inv: SlotHolder, i: number, carry: ItemStack | null): ItemStack | null {
   const slot = inv.slots[i] ?? null;
   if (!carry) {
     if (!slot) return null;

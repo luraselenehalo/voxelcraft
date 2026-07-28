@@ -1,6 +1,7 @@
 import type { AtlasResult } from '../mesh/TextureAtlas';
 import { BLOCKS, Block } from '../blocks/registry';
-import { drawBlockIcon } from './icons';
+import { drawBlockIcon, drawItemIcon, updateDurabilityBar } from './icons';
+import type { ItemStack } from '../../shared/items';
 
 const SLOTS = 9;
 const ICON_PX = 32;
@@ -14,8 +15,11 @@ export class Hotbar {
   private readonly slotEls: HTMLDivElement[] = [];
   private readonly icons: HTMLCanvasElement[] = [];
   private readonly counts: HTMLSpanElement[] = [];
+  private readonly bars: HTMLElement[] = [];
   private readonly slots: Block[];
   private index = 0;
+  /** survival mirror, parallel to `slots`; null in creative */
+  private readonly stacks: (ItemStack | null)[] = new Array(SLOTS).fill(null);
 
   constructor(
     parent: HTMLElement,
@@ -49,6 +53,13 @@ export class Hotbar {
       count.className = 'slot-count';
       slot.appendChild(count);
       this.counts.push(count);
+
+      const bar = document.createElement('i');
+      bar.className = 'dur-bar';
+      bar.appendChild(document.createElement('b'));
+      bar.style.display = 'none';
+      slot.appendChild(bar);
+      this.bars.push(bar);
 
       // tap / click a slot to select it (mobile parity with the number keys + wheel)
       slot.addEventListener('click', () => this.setIndex(i));
@@ -112,10 +123,32 @@ export class Hotbar {
     if (i === this.index) this.onSelect(block);
   }
 
+  /**
+   * Mirror a survival slot, including tools and their wear. Needed because `setStack` takes
+   * a Block and a tool has no block form — it would render as air.
+   */
+  setSurvivalStack(i: number, stack: ItemStack | null, atlas = this.atlas): void {
+    if (i < 0 || i >= SLOTS) return;
+    drawItemIcon(this.icons[i]!, atlas, stack?.item ?? null);
+    this.counts[i]!.textContent = stack && stack.count > 1 ? String(stack.count) : '';
+    updateDurabilityBar(this.bars[i]!, stack);
+    this.stacks[i] = stack;
+    if (i === this.index) this.onSelect(this.slots[i]!);
+  }
+
+  /** The survival stack in the selected slot (null in creative). */
+  get selectedStack(): ItemStack | null {
+    return this.stacks[this.index] ?? null;
+  }
+
   /** Survival shows stack counts; creative (infinite blocks) does not. */
   setShowCounts(on: boolean): void {
     this.root.classList.toggle('show-counts', on);
-    if (!on) for (const c of this.counts) c.textContent = '';
+    if (!on) {
+      for (const c of this.counts) c.textContent = '';
+      for (const b of this.bars) b.style.display = 'none';
+      this.stacks.fill(null);
+    }
   }
 
   getSlots(): Block[] {

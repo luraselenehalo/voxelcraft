@@ -6,6 +6,11 @@ const TILE_PX = 16;
 const COLS = 8;
 const ROWS = 8;
 
+/** First atlas tile used by non-block items. Blocks occupy 0..29. */
+export const ITEM_TILE_BASE = 30;
+export const TILE_STICK = ITEM_TILE_BASE + 16;
+export const TILE_COAL = ITEM_TILE_BASE + 17;
+
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -277,6 +282,67 @@ export function buildAtlas(): AtlasResult {
     for (const [x, y] of clumps) {
       const n = 26 + Math.floor(r() * 16);
       px(ox, oy, x, y, n, n, n + 3, 1);
+    }
+  }
+
+  // ── 30..45 tools (4 classes x 4 materials), 46 stick, 47 coal ──
+  // Drawn procedurally like every other tile: one silhouette per class, tinted per
+  // material, so 16 icons cost 16 tiles and no art assets.
+  {
+    const HEAD: Record<string, number[][]> = {
+      // head pixels, drawn in the material colour (x, y) in a 16x16 tile
+      pickaxe: [[4,3],[5,3],[6,3],[9,3],[10,3],[11,3],[3,4],[4,4],[11,4],[12,4],[7,4],[8,4],[7,5],[8,5]],
+      axe: [[5,3],[6,3],[7,3],[8,3],[4,4],[5,4],[6,4],[7,4],[8,4],[4,5],[5,5],[6,5],[7,5],[5,6],[6,6]],
+      shovel: [[6,3],[7,3],[8,3],[9,3],[6,4],[7,4],[8,4],[9,4],[7,5],[8,5]],
+      sword: [[9,2],[10,2],[8,3],[9,3],[7,4],[8,4],[6,5],[7,5],[5,6],[6,6]],
+    };
+    // handle runs from the head down to the bottom-left corner
+    const HANDLE: Record<string, number[][]> = {
+      pickaxe: [[7,6],[7,7],[6,8],[6,9],[5,10],[5,11],[4,12],[4,13]],
+      axe: [[5,7],[5,8],[4,9],[4,10],[4,11],[3,12],[3,13]],
+      shovel: [[7,6],[7,7],[6,8],[6,9],[5,10],[5,11],[4,12],[4,13]],
+      sword: [[5,7],[4,8],[3,9],[4,10],[3,10],[2,11],[3,11]],
+    };
+    const MAT_COLOR: Record<string, [number, number, number]> = {
+      wood: [150, 108, 62],
+      stone: [128, 128, 132],
+      iron: [216, 216, 220],
+      diamond: [96, 220, 214],
+    };
+    const WOOD_HANDLE: [number, number, number] = [110, 78, 44];
+    const CLASSES = ['pickaxe', 'axe', 'shovel', 'sword'];
+    const MATS = ['wood', 'stone', 'iron', 'diamond'];
+    for (let ci = 0; ci < CLASSES.length; ci++) {
+      for (let mi = 0; mi < MATS.length; mi++) {
+        const tile = ITEM_TILE_BASE + ci * 4 + mi;
+        const [ox, oy] = tileOrigin(tile);
+        const cls = CLASSES[ci]!;
+        const col = MAT_COLOR[MATS[mi]!]!;
+        for (const [x, y] of HANDLE[cls]!) px(ox, oy, x, y, WOOD_HANDLE[0], WOOD_HANDLE[1], WOOD_HANDLE[2], 1);
+        for (const [x, y] of HEAD[cls]!) px(ox, oy, x, y, col[0], col[1], col[2], 1);
+        // a light edge so the head reads at 32 px
+        for (const [x, y] of HEAD[cls]!.slice(0, 3)) px(ox, oy, x, y - 0 , Math.min(255, col[0] + 40), Math.min(255, col[1] + 40), Math.min(255, col[2] + 40), 1);
+      }
+    }
+    // 46 stick
+    {
+      const [ox, oy] = tileOrigin(TILE_STICK);
+      const run: number[][] = [[10,3],[10,4],[9,5],[9,6],[8,7],[8,8],[7,9],[7,10],[6,11],[6,12]];
+      for (const [x, y] of run) {
+        px(ox, oy, x, y, 138, 100, 56, 1);
+        px(ox, oy, x + 1, y, 112, 80, 44, 1);
+      }
+    }
+    // 47 coal
+    {
+      const [ox, oy] = tileOrigin(TILE_COAL);
+      const r = rng(4711);
+      const lump: number[][] = [[6,5],[7,5],[8,5],[5,6],[6,6],[7,6],[8,6],[9,6],[5,7],[6,7],[7,7],[8,7],[9,7],[6,8],[7,8],[8,8],[9,8],[7,9],[8,9]];
+      for (const [x, y] of lump) {
+        const n = 24 + Math.floor(r() * 22);
+        px(ox, oy, x, y, n, n, n + 4, 1);
+      }
+      px(ox, oy, 6, 6, 90, 90, 96, 1); // highlight
     }
   }
 

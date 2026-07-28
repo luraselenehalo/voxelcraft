@@ -8,7 +8,8 @@
 // Run: npx tsx scripts/p3-light.ts   (no server, no browser)
 
 import { Block, BLOCKS, buildBlockTables, hardnessOf, HARDNESS, MAX_BLOCK_ID } from '../src/shared/registry';
-import { dropsFor, itemIdByName } from '../src/shared/items';
+import { dropsFor, Item, itemIdByName } from '../src/shared/items';
+import { toolItemId } from '../src/shared/tools';
 import {
   daylightFactor,
   effectiveLight,
@@ -60,8 +61,11 @@ function main(): void {
 
   // ── 2) torches are obtainable ──
   console.log('\n[2] obtaining torches');
-  const coalDrop = dropsFor(Block.CoalOre);
-  check(coalDrop.length === 1 && coalDrop[0]!.item === Block.Torch && coalDrop[0]!.count === 2, 'coal ore drops 2 torches');
+  // P4 routes the torch supply through crafting: coal ore -> coal, coal + stick -> 4 torches
+  const pick = toolItemId('pickaxe', 'wood');
+  const coalDrop = dropsFor(Block.CoalOre, pick);
+  check(coalDrop.length === 1 && coalDrop[0]!.item === Item.Coal, 'coal ore drops coal (with a pickaxe)');
+  check(dropsFor(Block.CoalOre).length === 0, 'and nothing bare-handed — the harvest gate');
   check(dropsFor(Block.Torch)[0]?.item === Block.Torch, 'a mined torch drops itself');
   check(itemIdByName('torch') === Block.Torch, 'torches can be given by name');
   check(itemIdByName('coal ore') === Block.CoalOre, 'so can coal ore');

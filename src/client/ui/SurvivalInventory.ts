@@ -7,10 +7,10 @@
 // testable without a browser.
 
 import type { AtlasResult } from '../mesh/TextureAtlas';
-import { Block } from '../blocks/registry';
-import { drawBlockIcon } from './icons';
-import { blockForItem, itemName, type ItemStack } from '../../shared/items';
+import { drawItemIcon, updateDurabilityBar } from './icons';
+import { itemName, type ItemStack } from '../../shared/items';
 import {
+  addStack,
   clickSlot,
   HOTBAR_SIZE,
   INVENTORY_SIZE,
@@ -18,6 +18,14 @@ import {
   rightClickSlot,
   type InventoryState,
 } from '../../shared/inventory';
+import { craftResult, returnCraftingGrid, takeResult, type CraftingState } from '../../shared/crafting';
+
+interface CellView {
+  cell: HTMLDivElement;
+  icon: HTMLCanvasElement;
+  count: HTMLSpanElement;
+  bar: HTMLElement;
+}
 
 export interface SurvivalInventoryCallbacks {
   /** Persist + mirror onto the hotbar after any change. */
@@ -28,9 +36,9 @@ export interface SurvivalInventoryCallbacks {
 
 export class SurvivalInventory {
   private readonly root: HTMLDivElement;
-  private readonly cells: HTMLDivElement[] = [];
-  private readonly icons: HTMLCanvasElement[] = [];
-  private readonly counts: HTMLSpanElement[] = [];
+  private readonly invCells: CellView[] = [];
+  private readonly craftCells: CellView[] = [];
+  private resultCell: CellView | null = null;
   private readonly cursorEl: HTMLDivElement;
   private readonly cursorCanvas: HTMLCanvasElement;
   private readonly cursorCount: HTMLSpanElement;
@@ -41,6 +49,7 @@ export class SurvivalInventory {
     parent: HTMLElement,
     private readonly atlas: AtlasResult,
     private readonly inv: InventoryState,
+    private readonly craft: CraftingState,
     private readonly cb: SurvivalInventoryCallbacks,
   ) {
     this.root = document.createElement('div');
@@ -51,9 +60,24 @@ export class SurvivalInventory {
     win.className = 'inv-window';
     win.innerHTML = `<div class="inv-title">Inventory</div>`;
 
+    // 2x2 crafting grid + result
+    const craftRow = document.createElement('div');
+    craftRow.className = 'craft-row';
+    const craftGrid = document.createElement('div');
+    craftGrid.className = 'craft-grid';
+    for (let i = 0; i < 4; i++) craftGrid.appendChild(this.buildCell(i, 'craft'));
+    const arrow = document.createElement('span');
+    arrow.className = 'craft-arrow';
+    arrow.textContent = '\u2192';
+    const resultWrap = document.createElement('div');
+    resultWrap.className = 'craft-result';
+    resultWrap.appendChild(this.buildCell(0, 'result'));
+    craftRow.append(craftGrid, arrow, resultWrap);
+    win.appendChild(craftRow);
+
     const grid = document.createElement('div');
     grid.className = 'inv-grid';
-    for (let i = HOTBAR_SIZE; i < INVENTORY_SIZE; i++) grid.appendChild(this.buildCell(i));
+    for (let i = HOTBAR_SIZE; i < INVENTORY_SIZE; i++) grid.appendChild(this.buildCell(i, 'inv'));
     win.appendChild(grid);
 
     const hint = document.createElement('div');
@@ -63,7 +87,7 @@ export class SurvivalInventory {
 
     const hotbarRow = document.createElement('div');
     hotbarRow.className = 'inv-hotbar';
-    for (let i = 0; i < HOTBAR_SIZE; i++) hotbarRow.appendChild(this.buildCell(i));
+    for (let i = 0; i < HOTBAR_SIZE; i++) hotbarRow.appendChild(this.buildCell(i, 'inv'));
     win.appendChild(hotbarRow);
 
     this.root.appendChild(win);
@@ -88,19 +112,26 @@ export class SurvivalInventory {
     this.root.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
-  private buildCell(index: number): HTMLDivElement {
+  private buildCell(index: number, kind: 'inv' | 'craft' | 'result'): HTMLDivElement {
     const cell = document.createElement('div');
     cell.className = 'inv-slot';
     cell.dataset.slot = String(index);
+    cell.dataset.kind = kind;
     const icon = document.createElement('canvas');
     icon.width = icon.height = 32;
     cell.appendChild(icon);
     const count = document.createElement('span');
     count.className = 'slot-count';
     cell.appendChild(count);
-    this.cells[index] = cell;
-    this.icons[index] = icon;
-    this.counts[index] = count;
+    const bar = document.createElement('i');
+    bar.className = 'dur-bar';
+    bar.appendChild(document.createElement('b'));
+    bar.style.display = 'none';
+    cell.appendChild(bar);
+    const view: CellView = { cell, icon, count, bar };
+    if (kind === 'inv') this.invCells[index] = view;
+    else if (kind === 'craft') this.craftCells[index] = view;
+    else this.resultCell = view;
     return cell;
   }
 
@@ -118,15 +149,21 @@ export class SurvivalInventory {
     e.preventDefault();
     const i = Number(cell.dataset.slot);
     if (!Number.isInteger(i)) return;
+    const kind = (cell.dataset.kind ?? 'inv') as 'inv' | 'craft' | 'result';
 
-    if (e.shiftKey && e.button === 0 && !this.carry) {
-      quickMove(this.inv, i);
-    } else if (e.button === 2) {
-      this.setCarry(rightClickSlot(this.inv, i, this.carry));
-    } else if (e.button === 0) {
-      this.setCarry(clickSlot(this.inv, i, this.carry));
+    if (kind === 'result') {
+      this.takeCrafted(e.shiftKey);
     } else {
-      return;
+      const target = kind === 'craft' ? this.craft : this.inv;
+      if (e.shiftKey && e.button === 0 && !this.carry && kind === 'inv') {
+        quickMove(this.inv, i);
+      } else if (e.button === 2) {
+        this.setCarry(rightClickSlot(target, i, this.carry));
+      } else if (e.button === 0) {
+        this.setCarry(clickSlot(target, i, this.carry));
+      } else {
+        return;
+      }
     }
     this.refresh();
     this.cb.onChange();
@@ -139,8 +176,7 @@ export class SurvivalInventory {
       this.cursorCount.textContent = ''; // don't leave a stale count on the hidden cursor
       return;
     }
-    const block = blockForItem(this.carry.item);
-    drawBlockIcon(this.cursorCanvas, this.atlas, block ?? Block.Air);
+    drawItemIcon(this.cursorCanvas, this.atlas, this.carry.item);
     this.cursorCount.textContent = this.carry.count > 1 ? String(this.carry.count) : '';
     this.cursorEl.style.display = 'block';
   }
@@ -150,16 +186,42 @@ export class SurvivalInventory {
     this.cursorEl.style.top = `${e.clientY}px`;
   };
 
+  /** Craft once, or (shift) as many times as the ingredients and space allow. */
+  private takeCrafted(all: boolean): void {
+    let made = 0;
+    for (;;) {
+      if (!craftResult(this.craft)) break;
+      const out = takeResult(this.craft);
+      if (!out) break;
+      const leftover = addStack(this.inv, out);
+      if (leftover && leftover.count > 0) this.cb.onDrop(leftover);
+      made++;
+      if (!all) break;
+    }
+    if (made > 0) {
+      this.refresh();
+      this.cb.onChange();
+    }
+  }
+
+  private paint(view: CellView | null, s: ItemStack | null, active = false): void {
+    if (!view) return;
+    drawItemIcon(view.icon, this.atlas, s?.item ?? null);
+    view.count.textContent = s && s.count > 1 ? String(s.count) : '';
+    view.cell.title = s ? `${itemName(s.item)} × ${s.count}` : '';
+    view.cell.classList.toggle('active', active);
+    updateDurabilityBar(view.bar, s);
+  }
+
   /** Redraw every slot. Called on open and after any mutation — never per frame. */
   refresh(): void {
     for (let i = 0; i < INVENTORY_SIZE; i++) {
-      const s = this.inv.slots[i] ?? null;
-      const block = s ? blockForItem(s.item) : null;
-      drawBlockIcon(this.icons[i]!, this.atlas, block ?? Block.Air);
-      this.counts[i]!.textContent = s && s.count > 1 ? String(s.count) : '';
-      this.cells[i]!.title = s ? `${itemName(s.item)} × ${s.count}` : '';
-      this.cells[i]!.classList.toggle('active', i === this.inv.selected);
+      this.paint(this.invCells[i] ?? null, this.inv.slots[i] ?? null, i === this.inv.selected);
     }
+    for (let i = 0; i < this.craft.slots.length; i++) {
+      this.paint(this.craftCells[i] ?? null, this.craft.slots[i] ?? null);
+    }
+    this.paint(this.resultCell, craftResult(this.craft));
   }
 
   get isOpen(): boolean {
@@ -173,6 +235,14 @@ export class SurvivalInventory {
       this.refresh();
       window.addEventListener('mousemove', this.onMouseMove);
     } else {
+      // Hand the crafting grid back BEFORE anything else. Leaving items in the grid and
+      // closing the screen is the classic way a crafting UI silently eats ingredients.
+      returnCraftingGrid(
+        this.craft,
+        (st) => addStack(this.inv, st),
+        (st) => this.cb.onDrop(st),
+      );
+      this.cb.onChange();
       // closing while carrying must not vaporise the stack — Minecraft throws it
       if (this.carry) {
         this.cb.onDrop(this.carry);

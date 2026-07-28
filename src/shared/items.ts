@@ -7,7 +7,7 @@
 // hunting down every call site.
 
 import { Block, BLOCKS } from './registry';
-import { isTool, toolDurability, toolItemId, toolName, TOOL_CLASSES, TOOL_MATERIALS_ORDER } from './tools';
+import { canHarvest, isTool, toolDurability, toolItemId, toolName, TOOL_CLASSES, TOOL_MATERIALS_ORDER } from './tools';
 
 export type ItemId = number;
 
@@ -122,12 +122,16 @@ export function damageStack(s: ItemStack, n: number): boolean {
  * What a block yields when mined. Split out so P4 can make it tool-dependent (stone →
  * cobblestone only with a pickaxe) without touching the mining loop.
  */
-export function dropsFor(block: Block): ItemStack[] {
+export function dropsFor(block: Block, tool: ItemId | null = null): ItemStack[] {
   switch (block) {
     case Block.Air:
     case Block.Water:
     case Block.Bedrock:
       return [];
+  }
+  // THE tool mechanic: the wrong tool is not a slower dig, it is a total loss.
+  if (!canHarvest(tool, block)) return [];
+  switch (block) {
     // Minecraft: stone drops cobblestone, grass drops dirt, leaves usually drop nothing
     case Block.Stone:
       return [{ item: itemForBlock(Block.Cobblestone), count: 1 }];
@@ -135,10 +139,9 @@ export function dropsFor(block: Block): ItemStack[] {
       return [{ item: itemForBlock(Block.Dirt), count: 1 }];
     case Block.Leaves:
       return [];
-    // Until crafting exists (P7), coal IS the torch supply — mining a seam is what makes
-    // an area lightable, which is what makes it safe once hostiles spawn in the dark.
+    // Coal is the torch supply, via the crafting grid (coal + stick -> 4 torches).
     case Block.CoalOre:
-      return [{ item: itemForBlock(Block.Torch), count: 2 }];
+      return [{ item: Item.Coal, count: 1 }];
     default:
       return [{ item: itemForBlock(block), count: 1 }];
   }

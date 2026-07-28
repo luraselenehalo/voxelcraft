@@ -4,6 +4,7 @@
 
 import { hardnessOf } from './registry';
 import { BLOCK_CRACK_STAGES } from './gameRules';
+import { canHarvest, toolSpeedFor } from './tools';
 
 /** Minecraft simulates mining at 20 ticks per second. */
 export const TICKS_PER_SEC = 20;
@@ -47,6 +48,15 @@ export function breakTimeSeconds(id: number, toolSpeed = 1, canHarvest = true): 
  * cracks. Matches the quantisation the server already uses for zombie block-chewing
  * (see ZombieAI), so both producers drive the same renderer identically.
  */
+/**
+ * Break time for a block with a specific item in hand — the front door the game uses.
+ * Feeds the two independent tool tests into the formula: class match sets the speed,
+ * harvest level picks the ÷30 or the ÷100 divisor.
+ */
+export function breakTimeWith(tool: number | null, block: number): number {
+  return breakTimeSeconds(block, toolSpeedFor(tool, block), canHarvest(tool, block));
+}
+
 export function crackStageFor(progress: number): number {
   if (!(progress > 0)) return 0; // also catches NaN
   if (progress >= 1) return BLOCK_CRACK_STAGES;
