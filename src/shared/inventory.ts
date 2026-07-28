@@ -5,7 +5,7 @@
 // NOT to be confused with `PlayerInventory` in shared/protocol.ts, which is the co-op
 // server's fixed counter struct (weapons/potions/barricades). They are different games.
 
-import { maxStack, sameItem, type ItemId, type ItemStack } from './items';
+import { copyStack, isDamageable, makeStack, maxStack, normalizeStack, sameItem, type ItemId, type ItemStack } from './items';
 
 export const HOTBAR_SIZE = 9;
 export const MAIN_SIZE = 27;
@@ -53,10 +53,30 @@ export function addItem(inv: InventoryState, item: ItemId, count: number): numbe
   for (let i = 0; i < INVENTORY_SIZE && left > 0; i++) {
     if (inv.slots[i]) continue;
     const take = Math.min(limit, left);
-    inv.slots[i] = { item, count: take };
+    inv.slots[i] = makeStack(item, take); // makeStack stamps dmg on damageable items
     left -= take;
   }
   return left;
+}
+
+/**
+ * Put an EXISTING stack in, preserving its durability. Returns the leftover, or null if it
+ * all fitted. `addItem` cannot be used for tools: it takes an id and a count, so it has no
+ * way to carry the wear — a damaged pickaxe picked up off the floor would come back new.
+ */
+export function addStack(inv: InventoryState, stack: ItemStack): ItemStack | null {
+  normalizeStack(stack);
+  if (isDamageable(stack.item)) {
+    for (let i = 0; i < INVENTORY_SIZE; i++) {
+      if (inv.slots[i]) continue;
+      inv.slots[i] = copyStack(stack);
+      return null;
+    }
+    return stack; // no empty slot; tools never merge into a partial one
+  }
+  const left = addItem(inv, stack.item, stack.count);
+  if (left <= 0) return null;
+  return { item: stack.item, count: left };
 }
 
 /** How many of `item` could be accepted right now, without mutating anything. */
@@ -84,7 +104,7 @@ export function takeFromSlot(inv: InventoryState, i: number, n: number): ItemSta
   const take = Math.min(s.count, Math.floor(n));
   if (take <= 0) return null;
   s.count -= take;
-  const out: ItemStack = { item: s.item, count: take };
+  const out: ItemStack = s.dmg === undefined ? { item: s.item, count: take } : { item: s.item, count: take, dmg: s.dmg };
   if (s.count <= 0) inv.slots[i] = null;
   return out;
 }
@@ -134,7 +154,9 @@ export function rightClickSlot(inv: InventoryState, i: number, carry: ItemStack 
     return takeFromSlot(inv, i, half);
   }
   if (!slot) {
-    inv.slots[i] = { item: carry.item, count: 1 };
+    // carry dmg across: right-clicking a damaged tool into an empty slot used to hand back
+    // a pristine one
+    inv.slots[i] = carry.dmg === undefined ? { item: carry.item, count: 1 } : { item: carry.item, count: 1, dmg: carry.dmg };
     carry.count -= 1;
     return carry.count > 0 ? carry : null;
   }
@@ -167,7 +189,7 @@ export function quickMove(inv: InventoryState, i: number): boolean {
   }
   for (let j = from.lo; j < from.hi && s.count > 0; j++) {
     if (inv.slots[j]) continue;
-    inv.slots[j] = { item: s.item, count: s.count };
+    inv.slots[j] = copyStack(s); // copyStack carries dmg
     s.count = 0;
     moved = true;
   }
@@ -177,19 +199,21 @@ export function quickMove(inv: InventoryState, i: number): boolean {
 
 // ── persistence ────────────────────────────────────────────────────────────────────
 /** Compact save shape: 0 for an empty slot, [item, count] otherwise. */
-export type SavedSlot = 0 | [ItemId, number];
+export type SavedSlot = 0 | [ItemId, number] | [ItemId, number, number];
 export interface SavedInventory {
   ver: number;
   selected: number;
   slots: SavedSlot[];
 }
-export const INVENTORY_SAVE_VERSION = 1;
+export const INVENTORY_SAVE_VERSION = 2; // v2 adds the optional durability element
 
 export function serializeInventory(inv: InventoryState): SavedInventory {
   return {
     ver: INVENTORY_SAVE_VERSION,
     selected: inv.selected,
-    slots: inv.slots.map((s) => (s ? ([s.item, s.count] as SavedSlot) : 0)),
+    slots: inv.slots.map((s) =>
+      s ? ((s.dmg === undefined ? [s.item, s.count] : [s.item, s.count, s.dmg]) as SavedSlot) : 0,
+    ),
   };
 }
 
@@ -204,7 +228,10 @@ export function deserializeInventory(raw: unknown): InventoryState {
     const item = Number(s[0]);
     const count = Math.floor(Number(s[1]));
     if (!Number.isInteger(item) || item <= 0 || !Number.isFinite(count) || count <= 0) continue;
-    inv.slots[i] = { item, count: Math.min(count, maxStack(item)) };
+    const stack: ItemStack = { item, count: Math.min(count, maxStack(item)) };
+    if (s.length >= 3) stack.dmg = Number(s[2]);
+    inv.slots[i] = normalizeStack(stack); // clamps dmg, forces count 1 on tools
+    
   }
   const sel = Math.floor(Number(src.selected));
   inv.selected = Number.isInteger(sel) && sel >= 0 && sel < HOTBAR_SIZE ? sel : 0;

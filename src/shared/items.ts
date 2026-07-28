@@ -7,6 +7,7 @@
 // hunting down every call site.
 
 import { Block, BLOCKS } from './registry';
+import { isTool, toolDurability, toolItemId, toolName, TOOL_CLASSES, TOOL_MATERIALS_ORDER } from './tools';
 
 export type ItemId = number;
 
@@ -19,6 +20,36 @@ export const DEFAULT_MAX_STACK = 64;
 export interface ItemStack {
   item: ItemId;
   count: number;
+  /**
+   * Uses already spent, for damageable items only. Absent on everything else.
+   * EVERY function that copies or rebuilds a stack must carry this through — dropping it
+   * is a silent free repair, and the places that can do it are listed in shared/inventory.ts.
+   */
+  dmg?: number;
+}
+
+/** Non-block materials. Tools live at 1040+ (see shared/tools.ts). */
+export const Item = {
+  Stick: 1024,
+  Coal: 1025,
+  IronIngot: 1026,
+  Diamond: 1027,
+} as const;
+
+const MATERIAL_NAMES: Record<number, string> = {
+  [Item.Stick]: 'Stick',
+  [Item.Coal]: 'Coal',
+  [Item.IronIngot]: 'Iron Ingot',
+  [Item.Diamond]: 'Diamond',
+};
+
+/** Does this item wear out? (Only tools, in P4.) */
+export function isDamageable(item: ItemId): boolean {
+  return isTool(item);
+}
+
+export function maxDamage(item: ItemId): number {
+  return toolDurability(item);
 }
 
 /** The item you get for holding/mining a block. */
@@ -34,21 +65,57 @@ export function blockForItem(i: ItemId): Block | null {
 
 export function itemName(i: ItemId): string {
   const b = blockForItem(i);
-  return b !== null ? (BLOCKS[b]?.name ?? 'Unknown') : 'Unknown';
+  if (b !== null) return BLOCKS[b]?.name ?? 'Unknown';
+  return toolName(i) ?? MATERIAL_NAMES[i] ?? 'Unknown';
 }
 
-export function maxStack(_i: ItemId): number {
-  return DEFAULT_MAX_STACK;
+export function maxStack(i: ItemId): number {
+  return isDamageable(i) ? 1 : DEFAULT_MAX_STACK;
 }
 
-/** Two stacks that can merge? (Same item — P4 adds a durability/NBT comparison here.) */
+/**
+ * Two stacks that can merge?
+ *
+ * Damageable items NEVER merge — not even two tools of identical wear. Merging them would
+ * mean one durability value has to win, which either repairs a tool or destroys one.
+ */
 export function sameItem(a: ItemStack | null, b: ItemStack | null): boolean {
-  return !!a && !!b && a.item === b.item;
+  if (!a || !b || a.item !== b.item) return false;
+  return !isDamageable(a.item);
 }
 
 /** Always copy on hand-off: a ground entity and an inventory slot must never share one. */
 export function copyStack(s: ItemStack): ItemStack {
-  return { item: s.item, count: s.count };
+  return s.dmg === undefined ? { item: s.item, count: s.count } : { item: s.item, count: s.count, dmg: s.dmg };
+}
+
+/**
+ * Give a stack a valid shape: damageable items always carry a `dmg`, everything else never
+ * does. One choke point, so no call site has to remember the rule.
+ */
+export function normalizeStack(s: ItemStack): ItemStack {
+  if (!isDamageable(s.item)) {
+    if (s.dmg !== undefined) delete s.dmg;
+    s.count = Math.max(1, Math.floor(s.count));
+    return s;
+  }
+  s.count = 1; // tools never stack
+  const max = maxDamage(s.item);
+  if (!Number.isFinite(s.dmg as number) || (s.dmg as number) < 0) s.dmg = 0;
+  else s.dmg = Math.min(Math.floor(s.dmg as number), max);
+  return s;
+}
+
+/** A fresh, undamaged stack of `item`. */
+export function makeStack(item: ItemId, count = 1): ItemStack {
+  return normalizeStack({ item, count });
+}
+
+/** Spend `n` uses. Returns true when the item BROKE and should be removed. */
+export function damageStack(s: ItemStack, n: number): boolean {
+  if (!isDamageable(s.item) || n <= 0) return false;
+  s.dmg = (s.dmg ?? 0) + n;
+  return s.dmg >= maxDamage(s.item);
 }
 
 /**
@@ -80,6 +147,17 @@ export function dropsFor(block: Block): ItemStack[] {
 /** Item ids a player can be given by name (`/give`). Block names, lower-cased, no spaces. */
 export function itemIdByName(name: string): ItemId | null {
   const want = name.toLowerCase().replace(/[\s_-]/g, '');
+  // tools and materials first — they are not in the block registry
+  for (const cls of TOOL_CLASSES) {
+    for (const mat of TOOL_MATERIALS_ORDER) {
+      const id = toolItemId(cls, mat);
+      if ((toolName(id) ?? '').toLowerCase().replace(/[\s_-]/g, '') === want) return id;
+    }
+  }
+  for (const key of Object.keys(MATERIAL_NAMES)) {
+    const id = Number(key);
+    if (MATERIAL_NAMES[id]!.toLowerCase().replace(/[\s_-]/g, '') === want) return id;
+  }
   for (const key of Object.keys(BLOCKS)) {
     const id = Number(key) as Block;
     if (id === Block.Air) continue;
