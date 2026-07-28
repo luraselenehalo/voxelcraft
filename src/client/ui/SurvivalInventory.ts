@@ -279,9 +279,19 @@ export class SurvivalInventory {
         (st) => this.cb.onDrop(st),
       );
       this.cb.onChange();
-      // closing while carrying must not vaporise the stack — Minecraft throws it
+      /**
+       * A carried stack goes back into the inventory, and only what genuinely does not fit
+       * is thrown — the same rule the crafting grid above already uses.
+       *
+       * Minecraft throws it instead, but Minecraft closes the GUI onto a 3D view where you
+       * watch the item arc out of your character. Here you are holding a stack, you press E
+       * to leave, and it is silently gone: the throw happens behind a menu, at eye height,
+       * with forward velocity. Closing a screen is not a "discard" gesture — clicking
+       * outside the window is, and that one still throws.
+       */
       if (this.carry) {
-        this.cb.onDrop(this.carry);
+        const leftover = addStack(this.inv, this.carry);
+        if (leftover && leftover.count > 0) this.cb.onDrop(leftover);
         this.setCarry(null);
         this.cb.onChange();
       }
