@@ -7,9 +7,11 @@
 import type { Player } from './Player';
 import { Block, isSolid } from '../blocks/registry';
 import {
+  applyDamage,
   createHealth,
   respawnHealth,
   tickHealth,
+  type DamageCause,
   type DamageEvent,
   type HealthEnv,
   type HealthState,
@@ -39,6 +41,22 @@ export class Health {
   private lastY: number | null = null;
 
   constructor(private readonly cb: HealthCallbacks) {}
+
+  /**
+   * Damage from an outside source (a mob). Goes through the SAME invulnerability rules as
+   * environmental damage, so a zombie punch and a fall in the same half-second interact
+   * exactly as they do in Minecraft. Returns how much actually landed.
+   */
+  damage(amount: number, cause: DamageCause): number {
+    if (this.state.dead) return 0;
+    const landed = applyDamage(this.state, amount, cause);
+    if (landed > 0) {
+      this.cb.onHurt([{ cause, amount: landed }]);
+      this.cb.onChange(this.state);
+      if (this.state.dead) this.cb.onDeath();
+    }
+    return landed;
+  }
 
   /** Call after any teleport (respawn, /tp) so the jump isn't booked as a fall. */
   resetFall(): void {

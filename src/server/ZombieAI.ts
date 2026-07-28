@@ -3,7 +3,8 @@
 // the arena, hop 1-block ledges, and melee their target. Combat resolution (player
 // hits) lives here too. Pure Node — NO Three.js / DOM. M4 scales counts/speed/hp.
 
-import { moveAABB, type AABBBody } from '../shared/physics';
+import { type AABBBody } from '../shared/physics';
+import { seekStep } from '../shared/mobAI';
 import type { ServerWorld } from './ServerWorld';
 import { ARENA, ARENA_HALF } from '../shared/arena';
 import {
@@ -43,8 +44,6 @@ export interface ZTarget {
   z: number;
 }
 
-const GRAVITY = 26;
-const HOP_SPEED = 8;
 const REACH_HEIGHT = 1.5; // max vertical gap a zombie can melee across; above this the target is "pillared"
 
 export class ZombieAI {
@@ -197,29 +196,12 @@ export class ZombieAI {
         tpid = p.id;
       }
 
-      const dx = tx - z.position.x;
-      const dz = tz - z.position.z;
-      const dist = Math.hypot(dx, dz) || 1;
-      const vertGap = ty - z.position.y; // how far above the zombie the target sits
-      z.yaw = Math.atan2(-dx, -dz); // model faces -Z at yaw 0
-
+      const vertGap = ty - z.position.y; // how far above the zombie the target sits (pre-move)
       const reach = tpid === null ? ZOMBIE_SIM.baseAttackRange : ZOMBIE_SIM.attackRange;
-      const moving = dist > reach * 0.9;
 
-      z.velocity.x = (moving ? (dx / dist) * z.speed : 0) + z.kx;
-      z.velocity.z = (moving ? (dz / dist) * z.speed : 0) + z.kz;
-      z.velocity.y -= GRAVITY * dt;
-      z.kx *= 0.85;
-      z.kz *= 0.85;
-
-      const bx = z.position.x;
-      const bz = z.position.z;
-      moveAABB(this.world, z, dt);
-      // auto-hop a 1-block ledge if it got stuck while wanting to move
-      const moved = (z.position.x - bx) ** 2 + (z.position.z - bz) ** 2;
-      const want = (z.velocity.x * dt) ** 2 + (z.velocity.z * dt) ** 2;
-      const stuck = moving && z.onGround && moved < want * 0.25;
-      if (stuck) z.velocity.y = HOP_SPEED;
+      // locomotion (direction, gravity, knockback decay, collision, ledge hop) is shared
+      // with the single-player hostiles — same constants, same order, same results.
+      const { dist, stuck } = seekStep(this.world, z, tx, tz, z.speed, dt, reach);
 
       // a player is only meleeable when reachable: close horizontally AND not perched
       // out of reach overhead (a pillar). Otherwise the zombie is "blocked".

@@ -85,7 +85,34 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 ดู `docs/superpowers/specs/2026-07-27-minecraft-parity-roadmap-design.md` — เป้าหมายคือ **Survival เต็มรูปแบบ**
 แบ่งเป็น P0 (MP hardening) → P1 (format prep: `voxels`→Uint16 + `states` lazy) → P2 (วงจรขุด) → P3 (survival
 gamemode + มอนสเตอร์กลางคืน) → P4 (เครื่องมือ) → P5 (รูปทรงใน mesher) → P6 (โลก+บรรยากาศ) → P7 (คราฟต์เต็ม) →
-P8 (แสงเงา + ตั้งค่าแบบ MC). **P0–P2 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+P8 (แสงเงา + ตั้งค่าแบบ MC). **P0–P3 เสร็จแล้ว** ที่เหลือยังไม่ทำ
+
+### P3 — Survival gamemode (เสร็จ, 3 pass)
+- **เลือด/ดาเมจ:** `shared/health.ts` (บริสุทธิ์, tick 20Hz) + `client/player/Health.ts` (driver)
+  - fall damage = **`ceil(fallDistance - 3)`** ไม่ใช่ floor · fall distance คิดจาก **position delta ไม่ใช่ velocity**
+    (เฟรมที่โดน collision clamp จะนับเกิน) · ปีนขึ้นไม่คืนระยะ · `noFall` ตอนบิน/ในน้ำ/**คอลัมน์ยังไม่โหลด**
+    (`getBlock` คืน air = ดูเหมือนตกอิสระ → ตายทันทีที่ chunk มาถึง)
+  - invulnerability ใช้กฎเต็มของ MC: ในครึ่งแรกของหน้าต่าง หมัดที่**แรงกว่า**ยังเข้าเฉพาะส่วนที่เกิน
+  - suffocation **ไม่ hardcode อัตรา** — ยิง 1 dmg ทุก tick แล้วให้ i-frames คุมเอง ได้ ~10 ครั้ง/5 วิพอดี
+  - ตาย → ปิดหน้ากระเป๋า**ก่อน**เทของ (ของบนเคอร์เซอร์ไม่อยู่ในช่องไหน จะหายถ้าเทก่อน)
+  - HUD หัวใจ/ฟองอากาศวาดลง canvas redraw เฉพาะตอนเลขเปลี่ยน · `panel = 'dead'` ได้ pointer-lock veto ฟรี
+- **Torch + กฎแสง:** Candle → Torch (**คง id 27** saved world ไม่พัง), แสง 14, + `CoalOre` (id 28) ดรอป 2 คบเพลิง
+  - `shared/lightRules.ts`: `effectiveLight = max(blockLight, floor(skyLight × daylightFactor))`
+    — อ่านช่องเดียวไม่ได้ (sky อย่างเดียว = ทุ่งสว่างตอนเที่ยงคืน, block อย่างเดียว = ซอมบี้เกิดกลางแดด)
+  - `SAFE_LIGHT = 8` คู่กับ torch 14 → **ปลอดภัยรัศมี 6 พอดี** นี่คือตัวกลไก ไม่ใช่เลขสุ่ม
+  - ⚠️ `MAX_BLOCK_ID` ต้อง **คำนวณจาก BLOCKS** — เดิมเขียนตายตัว, เพิ่มบล็อกแล้วไม่มี type error แต่ตาราง
+    8 ชุดที่ส่งเข้า worker สั้นไป 1 → บล็อกใหม่เรนเดอร์เป็นอากาศเงียบ ๆ
+  - ⚠️ `Lighting.onBlockChanged` เลิกใช้ `process(Infinity)` → `EDIT_LIGHT_BUDGET = 2000` ปล่อยหางให้ per-frame
+    (review ยืนยัน: ค่าแสง**ไม่ผิด แค่มาช้า** เพราะคิวเก็บพิกัดแล้วอ่านค่าใหม่ตอน pop)
+  - ⚠️ ถ่านหินต้องเป็น**สายแร่** ไม่ใช่เม็ดกระจาย — เวอร์ชันแรกได้ 262 ก้อน/คอลัมน์ = 1,048 คบเพลิง
+- **มอนสเตอร์กลางคืน:** `shared/mobAI.ts` (locomotion kernel ที่ **ZombieAI ของ co-op ใช้ร่วม** —
+  refactor แบบ behaviour-preserving ยืนยันด้วย co-op suite ครบ), `shared/mobs.ts` (stats + `canSpawnAt`),
+  `client/entities/HostileMobs.ts` (sim บริสุทธิ์ pooled) + `HostileRenderer.ts` (model pool, cap 16 / มือถือ 6)
+  - spawn ทุก 2 วิ, 12 candidate, วงแหวน 24–48 บล็อก, ต้องมีพื้น + headroom + **มืดพอตาม lightRules**
+  - ซอมบี้ไหม้กลางแดด (เคลียร์พื้นผิวตอนเช้าเอง) · melee height-limited สองทาง (ยืนบนเสาไม่โดน แต่ก็ฟันลงไม่ได้)
+  - หมัดเปล่า 3 dmg / 0.5 วิ / ระยะ 3.5 · การตีมอบมีลำดับก่อนการขุด (เหมือน MC)
+- **ทดสอบ:** `p3-health` 39, `p3-light` 38, `p3-mobs` 36 (รวมข้อชี้ขาด: **พื้นที่จุดคบเพลิงแล้วไม่เกิดมอนสเตอร์เลย**)
+  - ⚠️ เทสต์ co-op ควรรันบนเซิร์ฟเวอร์ที่เพิ่งเปิด — รันติดกันหลายชุดบน instance เดียว state ห้องจะค้างจนบางชุดตก
 
 ### P2 — วงจรขุด (เสร็จ, 3 pass)
 - **โหมด:** `settings.gamemode: 'creative' | 'survival'` (ดีฟอลต์ creative, coerce ใน `mergeSettings`)

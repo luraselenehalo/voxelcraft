@@ -33,6 +33,9 @@ import { Avatar } from './player/Avatar';
 import { EntityManager } from './entities/EntityManager';
 import { ItemDropManager } from './entities/ItemDrops';
 import { DropRenderer } from './entities/DropRenderer';
+import { HostileMobs } from './entities/HostileMobs';
+import { HostileRenderer } from './entities/HostileRenderer';
+import { HOSTILE_CAP_DESKTOP, HOSTILE_CAP_MOBILE, PLAYER_ATTACK_COOLDOWN_SEC, PLAYER_ATTACK_REACH, PLAYER_FIST_DAMAGE, PLAYER_KNOCKBACK, dropsForMob } from '../shared/mobs';
 import { dropsFor } from '../shared/items';
 import { addItem, consumeSelected, deserializeInventory, roomFor, serializeInventory, takeFromSlot } from '../shared/inventory';
 import { blockForItem, itemIdByName, itemName, type ItemStack } from '../shared/items';
@@ -116,6 +119,28 @@ async function main(): Promise<void> {
   // every drop of one type into a single instanced draw call.
   const itemDrops = new ItemDropManager(world);
   const dropRenderer = new DropRenderer(engine.scene, atlas);
+  // night monsters (single-player survival). Simulation is pure; the renderer pools models.
+  const hostiles = new HostileMobs(world, mobile ? HOSTILE_CAP_MOBILE : HOSTILE_CAP_DESKTOP, {
+    onPlayerHit: (damage, fx, fz) => {
+      const landed = health.damage(damage, 'mob');
+      if (landed > 0) {
+        // the client owns movement, so knockback is applied straight to our velocity
+        const dx = player.position.x - fx;
+        const dz = player.position.z - fz;
+        const d = Math.hypot(dx, dz) || 1;
+        player.velocity.x += (dx / d) * 5;
+        player.velocity.z += (dz / d) * 5;
+        player.velocity.y = Math.max(player.velocity.y, 4);
+      }
+    },
+    onDeath: (kind, x, y, z) => {
+      particles.burst(x, y + 0.5, z, Block.Poppy, 5); // a small red puff
+      for (const stack of dropsForMob(kind)) itemDrops.spawn(x, y + 0.5, z, { ...stack });
+    },
+  });
+  const hostileRenderer = new HostileRenderer(engine.scene);
+  let attackCooldown = 0;
+
   /** Survival slots (9 hotbar + 27 main), restored from the last session. */
   const survivalInv = deserializeInventory(save.getStoredInventory());
   const avatar = new Avatar(engine.scene); // third-person body
@@ -478,6 +503,8 @@ async function main(): Promise<void> {
       }
       syncSurvivalHotbar();
       persistInventory();
+      hostiles.clear();
+      hostileRenderer.clear();
       const cause = lastDamageCause;
       deathScreen.show(CAUSE_TEXT[cause] ?? CAUSE_TEXT.generic!);
       panel = 'dead';
@@ -783,6 +810,8 @@ async function main(): Promise<void> {
     entities.clear(); // drop single-player mobs
     itemDrops.clear(); // …and any single-player ground items (co-op has its own crates)
     dropRenderer.clear();
+    hostiles.clear();
+    hostileRenderer.clear();
     healthHUD.setVisible(false);
     deathScreen.hide();
 
@@ -1513,6 +1542,14 @@ async function main(): Promise<void> {
       // survival only, and only while actually playing — the pause menu, chat and the
       // inventory screen suspend drowning and suffocation, exactly like single-player MC
       if (active && survivalLocal() && !health.state.dead) health.update(dt, world, player);
+      // night monsters: only in single-player survival, and never while dead
+      if (survivalLocal() && !health.state.dead) {
+        hostiles.update(dt, player.position.x, player.position.y, player.position.z, timeOfDay);
+        hostileRenderer.sync(hostiles);
+      } else if (hostiles.count > 0) {
+        hostiles.clear();
+        hostileRenderer.clear();
+      }
       // ground items: simulate, then hand whatever the player walks over to the inventory.
       // `collect` returns how many were ACCEPTED — a full inventory leaves the remainder
       // on the floor instead of eating it.
@@ -1591,11 +1628,35 @@ async function main(): Promise<void> {
 
     // hold-to-break / hold-to-place (single-player; co-op sends one intent per click)
     if (!net) {
+      // Attacking a monster takes priority over mining: in Minecraft left-click hits the
+      // thing you are looking at, and only digs when there is nothing there.
+      let swingingAtMob = false;
+      if (attackCooldown > 0) attackCooldown -= dt;
+      if (active && survivalLocal() && attackHeld() && attackCooldown <= 0) {
+        // sample a point out in front of the eye — a cheap stand-in for a proper cone
+        const target = hostiles.pick(
+          eye.x + dir.x * 1.6,
+          eye.y + dir.y * 1.6,
+          eye.z + dir.z * 1.6,
+          PLAYER_ATTACK_REACH * 0.75,
+        );
+        if (target) {
+          attackCooldown = PLAYER_ATTACK_COOLDOWN_SEC;
+          swingingAtMob = true;
+          mining.stop(); // abandon any dig in progress — you are swinging at something else
+          const res = hostiles.hit(target, PLAYER_FIST_DAMAGE, player.position.x, player.position.z, PLAYER_KNOCKBACK);
+          if (res !== 'miss') {
+            audio.break();
+            triggerSwing();
+          }
+        }
+      }
+
       const cell =
         active && currentHit
           ? { x: currentHit.x, y: currentHit.y, z: currentHit.z, id: world.getBlock(currentHit.x, currentHit.y, currentHit.z) }
           : null;
-      mining.update(dt, active && attackHeld(), cell, !survivalLocal());
+      mining.update(dt, active && attackHeld() && !swingingAtMob, cell, !survivalLocal());
       blockCracks.update(performance.now()); // expire decals the mining loop stopped refreshing
       if (active && input.isMouseDown(2)) {
         placeRepeat -= dt;
