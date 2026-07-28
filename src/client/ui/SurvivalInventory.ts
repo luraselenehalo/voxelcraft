@@ -36,6 +36,7 @@ export interface SurvivalInventoryCallbacks {
 
 export class SurvivalInventory {
   private readonly root: HTMLDivElement;
+  private readonly win: HTMLDivElement;
   private readonly invCells: CellView[] = [];
   private readonly craftCells: CellView[] = [];
   private resultCell: CellView | null = null;
@@ -43,6 +44,8 @@ export class SurvivalInventory {
   private readonly cursorCanvas: HTMLCanvasElement;
   private readonly cursorCount: HTMLSpanElement;
   private carry: ItemStack | null = null;
+  /** the slot a drag started on, so releasing on a different one completes the move */
+  private pressedSlot: HTMLElement | null = null;
   private open = false;
 
   constructor(
@@ -57,6 +60,7 @@ export class SurvivalInventory {
     this.root.className = 'hidden';
 
     const win = document.createElement('div');
+    this.win = win;
     win.className = 'inv-window';
     win.innerHTML = `<div class="inv-title">Inventory</div>`;
 
@@ -109,6 +113,7 @@ export class SurvivalInventory {
     // one delegated handler for both buttons; contextmenu is suppressed so right-click
     // reaches us instead of opening the browser menu
     this.root.addEventListener('mousedown', (e) => this.onMouseDown(e));
+    this.root.addEventListener('mouseup', (e) => this.onMouseUp(e));
     this.root.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
@@ -138,8 +143,16 @@ export class SurvivalInventory {
   private onMouseDown(e: MouseEvent): void {
     const cell = (e.target as HTMLElement).closest('.inv-slot') as HTMLElement | null;
     if (!cell) {
-      // clicked the window background while carrying → throw it into the world
-      if (this.carry) {
+      /**
+       * Only a click OUTSIDE the window throws the carried stack away, exactly as in
+       * Minecraft. Anywhere inside it — the title, the hint, the 2px of padding between
+       * two slots — does nothing.
+       *
+       * This used to throw on any click that was not a slot, so missing a slot by a few
+       * pixels hurled the whole stack into the world behind you while you were looking at
+       * a menu and could not see it happen. A 40-slab stack vanished to a mis-click.
+       */
+      if (this.carry && !this.win.contains(e.target as Node)) {
         this.cb.onDrop(this.carry);
         this.setCarry(null);
         this.cb.onChange();
@@ -147,6 +160,7 @@ export class SurvivalInventory {
       return;
     }
     e.preventDefault();
+    this.pressedSlot = cell;
     const i = Number(cell.dataset.slot);
     if (!Number.isInteger(i)) return;
     const kind = (cell.dataset.kind ?? 'inv') as 'inv' | 'craft' | 'result';
@@ -165,6 +179,28 @@ export class SurvivalInventory {
         return;
       }
     }
+    this.refresh();
+    this.cb.onChange();
+  }
+
+  /**
+   * Finish a drag: press on one slot, release on another, and the stack lands there.
+   *
+   * The click-then-click flow is the authentic one and still works — this only adds the
+   * gesture every Minecraft player tries first. Releasing on the SAME slot is ignored, or
+   * picking a stack up would instantly put it back.
+   */
+  private onMouseUp(e: MouseEvent): void {
+    const from = this.pressedSlot;
+    this.pressedSlot = null;
+    if (!from || !this.carry || e.button !== 0) return;
+    const cell = (e.target as HTMLElement).closest('.inv-slot') as HTMLElement | null;
+    if (!cell || cell === from) return;
+    const kind = (cell.dataset.kind ?? 'inv') as 'inv' | 'craft' | 'result';
+    if (kind === 'result') return; // the output slot never accepts anything
+    const i = Number(cell.dataset.slot);
+    if (!Number.isInteger(i)) return;
+    this.setCarry(clickSlot(kind === 'craft' ? this.craft : this.inv, i, this.carry));
     this.refresh();
     this.cb.onChange();
   }

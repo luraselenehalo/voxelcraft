@@ -28,6 +28,11 @@ Phase 8 (multiplayer) และ Phase 9 (survival) ยังไม่ทำ (str
 - บล็อกเปล่งแสงมี `light?:number` (0..15) ใน `blocks/registry.ts` → ตาราง `emission` (Candle 13, Glowstone 15)
   ใช้ seed baked block-light flood fill
 - กระเป๋าแบบ carry-on-cursor: `src/ui/Inventory.ts` (คลิกหยิบ→ติดเมาส์, คลิกช่องล่าง=วาง, คลิกที่อื่น=ยกเลิก)
+  ⚠️ **กระเป๋า survival ต้องโยนของทิ้งเฉพาะตอนคลิก _นอก_ กรอบ** (`SurvivalInventory.win.contains`) —
+  เดิมโยนทุกครั้งที่คลิกไม่โดนช่อง ซึ่งรวมถึงแถบหัวเรื่องกับ **ช่องว่าง 2px ระหว่างช่อง** → คลิกพลาดไม่กี่พิกเซล
+  ของทั้งกองหลุดลงโลกหลังตัว ตอนที่ผู้เล่นกำลังมองเมนูอยู่และมองไม่เห็นว่ามันหายไปไหน (creative ไม่โดนเพราะของไม่จำกัด)
+  + รองรับ **ลาก** (mousedown ช่องหนึ่ง → mouseup อีกช่อง) เพราะเป็นท่าแรกที่ทุกคนลอง; ปล่อยที่ช่องเดิม = ไม่ทำอะไร
+  (ไม่งั้นหยิบขึ้นมาแล้วจะถูกวางกลับทันที)
 - แชท + คำสั่ง creative: `src/ui/Chat.ts` (เปิดด้วย T/Enter), `Input.setTextCapture` กันคีย์เกมตอนพิมพ์
   คำสั่ง: /time /tp /give /rd /freeze /clear /help
 - mesher มี 4 bucket แล้ว: opaque / transparent (น้ำ,กระจก) / cutout (พืช) / emissive (เทียน)
