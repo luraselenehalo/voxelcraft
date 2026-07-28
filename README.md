@@ -109,6 +109,7 @@ npx tsx scripts/p2-model.ts     # สูตรขุด + ทุกการด�
 npx tsx scripts/p2-drops.ts     # ของหล่น: ฟิสิกส์ / รวมกอง / เก็บของ
 npx tsx scripts/p3-health.ts    # เลือด ดาเมจ ฟื้นตัว
 npx tsx scripts/p3-light.ts     # กฎแสง + registry
+npx tsx scripts/p5-shapes.ts    # รูปทรงบล็อก: mesh / UV / การชน
 ```
 
 เทสต์ multiplayer ต่อ WebSocket จริง (เปิด `npm run server` ก่อน):
@@ -141,7 +142,8 @@ Phase 0–7 (sandbox), Phase 8 (co-op ห้องเรียน) และ P0�
 | ✅ P2 | วงจรขุด: กดค้างทุบ · ของหล่น · กระเป๋าแบบกอง |
 | ✅ P3 | Survival: เลือด/ดาเมจ/ตาย · มอนสเตอร์กลางคืน · คบเพลิง + กฎแสง |
 | ✅ P4 | เครื่องมือ: tier + ความเร็วขุด + ความทน + คราฟต์ 2×2 |
-| ⏳ P5–P8 | รูปทรงบล็อก (บันได/แผ่นครึ่ง) · ถ้ำ+biome+อากาศ · คราฟต์เต็ม · ตั้งค่าแบบ MC |
+| 🚧 P5 | รูปทรงบล็อก: แผ่นครึ่ง · บันได · รั้ว (บันไดปีน/ประตู อยู่ pass ถัดไป) |
+| ⏳ P6–P8 | ถ้ำ+biome+อากาศ · คราฟต์เต็ม · ตั้งค่าแบบ MC |
 
 แผนละเอียด: [PLAN.md](PLAN.md) · [PLAN_MULTIPLAYER.md](PLAN_MULTIPLAYER.md) ·
 [roadmap เทียบเท่า Minecraft](docs/superpowers/specs/2026-07-27-minecraft-parity-roadmap-design.md)

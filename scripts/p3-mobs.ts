@@ -35,6 +35,7 @@ const MIDNIGHT = 0.0;
 function world(blockLight = 0, skyLight = 0): MobWorld {
   return {
     getBlock: (_x, y) => (y <= 40 ? Block.Stone : Block.Air),
+    getState: () => 0, // shared physics is shape-aware since P5; this world has no shaped blocks
     getBlockLight: () => blockLight,
     getSkyLight: () => skyLight,
     hasChunkColumn: () => true,

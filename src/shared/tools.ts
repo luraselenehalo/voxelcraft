@@ -115,6 +115,13 @@ export const BLOCK_TOOL_RULES: Record<Block, BlockToolRule> = {
   [Block.Dandelion]: NO_TOOL,
   [Block.Torch]: NO_TOOL,
   [Block.CoalOre]: pick(),
+  // shaped blocks mine like the material they are made of — a cobblestone slab still
+  // needs a pickaxe or it drops nothing
+  [Block.OakSlab]: axe(),
+  [Block.CobblestoneSlab]: pick(),
+  [Block.OakStairs]: axe(),
+  [Block.CobblestoneStairs]: pick(),
+  [Block.OakFence]: axe(),
 };
 
 export function toolRuleOf(block: number): BlockToolRule {

@@ -43,6 +43,17 @@ export class ServerWorld {
     return this.blockAt(x, y, z);
   }
 
+  /**
+   * Always 0: the co-op edit map stores bare block ids, and P5's shaped blocks are refused
+   * at placement in co-op for exactly that reason (shared/protocol.ts's `place`/`blockSet`
+   * carry no state, so a stair would arrive facing north on every other client). When the
+   * protocol grows a state field this becomes a real lookup — until then, returning 0 is
+   * honest rather than convenient: the arena genuinely contains nothing shaped.
+   */
+  getState(_x: number, _y: number, _z: number): number {
+    return 0;
+  }
+
   private setEdit(x: number, y: number, z: number, id: number): void {
     const k = this.key(x, y, z);
     if (id === arenaBlockAt(x, y, z)) this.edits.delete(k); // back to base → drop the diff

@@ -56,7 +56,29 @@ export const COMPACT_TOOL_RECIPES: Recipe[] = [
   { ingredients: [COBBLE, STICK, STICK], result: toolItemId('sword', 'stone'), count: 1 },
 ];
 
-export const RECIPES: Recipe[] = [...BASIC_RECIPES, ...COMPACT_TOOL_RECIPES];
+/**
+ * P5 shapes. Also provisional: Minecraft's real recipes are all 3-wide (3 blocks in a row
+ * → 6 slabs, 6 → 4 stairs), which a 2×2 shapeless grid cannot express. These are the
+ * closest available ratios and every one is cheaper-or-equal, never worse. P7's table
+ * replaces them along with the tool shapes above.
+ *
+ * Routing stairs through slabs is deliberate: it makes the slab the first thing you
+ * discover, and it keeps every multiset here distinct from the tool recipes — a duplicate
+ * would not error, it would just make whichever recipe comes second unreachable.
+ */
+export const SHAPE_RECIPES: Recipe[] = [
+  { ingredients: [PLANK, PLANK, PLANK], result: Block.OakSlab, count: 6 },
+  { ingredients: [COBBLE, COBBLE, COBBLE], result: Block.CobblestoneSlab, count: 6 },
+  { ingredients: [Block.OakSlab, Block.OakSlab, Block.OakSlab, Block.OakSlab], result: Block.OakStairs, count: 2 },
+  {
+    ingredients: [Block.CobblestoneSlab, Block.CobblestoneSlab, Block.CobblestoneSlab, Block.CobblestoneSlab],
+    result: Block.CobblestoneStairs,
+    count: 2,
+  },
+  { ingredients: [PLANK, PLANK, PLANK, STICK], result: Block.OakFence, count: 2 },
+];
+
+export const RECIPES: Recipe[] = [...BASIC_RECIPES, ...COMPACT_TOOL_RECIPES, ...SHAPE_RECIPES];
 
 // ── matching ────────────────────────────────────────────────────────────────────────
 

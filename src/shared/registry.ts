@@ -3,6 +3,8 @@
 // separate, lazily-allocated state plane — see shared/Chunk.ts.
 // `textures` reference tile indices in the procedural atlas (see mesh/TextureAtlas.ts).
 
+import { ShapeKind, buildShapeTables, type ShapeTables } from './blockShapes';
+
 export enum Block {
   Air = 0,
   Grass = 1,
@@ -37,6 +39,15 @@ export enum Block {
   Torch = 27,
   // ore
   CoalOre = 28,
+  // P5 shaped blocks. Material is the id; orientation/half lives in the state byte.
+  // Only the two materials survival can actually obtain (planks from logs, cobblestone
+  // from stone) get shapes — bricks/sandstone/stone-brick are creative-only, so shaping
+  // them would add ids, recipes and picker entries no survival player can reach.
+  OakSlab = 29,
+  CobblestoneSlab = 30,
+  OakStairs = 31,
+  CobblestoneStairs = 32,
+  OakFence = 33,
 }
 
 // NOTE: the torch keeps block id 27 (it was the candle). That is what makes saved worlds
@@ -76,7 +87,36 @@ export const Tile = {
   CoalOre: 29,
 } as const;
 
-export type RenderType = 'cube' | 'cross';
+export type RenderType = 'cube' | 'cross' | 'slab' | 'stairs' | 'fence';
+
+/**
+ * Numeric form of RenderType, shipped to the mesh worker. Cube 0 and cross 1 keep the
+ * values the worker already branches on, so widening this is additive.
+ */
+export const SHAPE_CODE: Record<RenderType, number> = {
+  cube: ShapeKind.Cube,
+  cross: ShapeKind.Cross,
+  slab: ShapeKind.Slab,
+  stairs: ShapeKind.Stairs,
+  fence: ShapeKind.Fence,
+};
+
+export function shapeKindOf(id: number): number {
+  return SHAPE_CODE[BLOCKS[id as Block]?.renderType ?? 'cube'];
+}
+
+/**
+ * Two slabs of the same material make the full block back, rather than a separate
+ * "double slab" state. 3 planks → 6 slabs → 3 planks round-trips losslessly, and no
+ * drop rule, extra state value or extra shape is needed to express it.
+ */
+export const SLAB_PARENT: Partial<Record<Block, Block>> = {
+  [Block.OakSlab]: Block.Planks,
+  [Block.CobblestoneSlab]: Block.Cobblestone,
+};
+
+/** Render bucket: matches the mesher's four builders. */
+export const Bucket = { Opaque: 0, Transparent: 1, Cutout: 2, Emissive: 3 } as const;
 
 export interface BlockType {
   id: Block;
@@ -137,6 +177,12 @@ export const HARDNESS: Record<Block, number> = {
   [Block.Dandelion]: 0,
   [Block.Torch]: 0, // Minecraft torches break instantly
   [Block.CoalOre]: 3,
+  // shaped blocks inherit their parent material's hardness
+  [Block.OakSlab]: 2,
+  [Block.CobblestoneSlab]: 2,
+  [Block.OakStairs]: 2,
+  [Block.CobblestoneStairs]: 2,
+  [Block.OakFence]: 2,
 };
 
 export function hardnessOf(id: number): number {
@@ -257,6 +303,53 @@ export const BLOCKS: Record<Block, BlockType> = {
     solid: true,
     transparent: false,
   },
+
+  // ── P5 shapes ──
+  // NOTE: `transparent` stays FALSE. It is tempting to set it so the block stops culling
+  // its neighbours, but `transparent` also selects the blended DoubleSide material and the
+  // water-vs-water culling rule — a "transparent" stone slab would render blended and
+  // depth-sorted. What actually stops a shape from culling and from blocking light is
+  // isOpaque's full-cube clause below.
+  [Block.OakSlab]: {
+    id: Block.OakSlab,
+    name: 'Oak Slab',
+    textures: uniform(Tile.Planks),
+    solid: true,
+    transparent: false,
+    renderType: 'slab',
+  },
+  [Block.CobblestoneSlab]: {
+    id: Block.CobblestoneSlab,
+    name: 'Cobblestone Slab',
+    textures: uniform(Tile.Cobblestone),
+    solid: true,
+    transparent: false,
+    renderType: 'slab',
+  },
+  [Block.OakStairs]: {
+    id: Block.OakStairs,
+    name: 'Oak Stairs',
+    textures: uniform(Tile.Planks),
+    solid: true,
+    transparent: false,
+    renderType: 'stairs',
+  },
+  [Block.CobblestoneStairs]: {
+    id: Block.CobblestoneStairs,
+    name: 'Cobblestone Stairs',
+    textures: uniform(Tile.Cobblestone),
+    solid: true,
+    transparent: false,
+    renderType: 'stairs',
+  },
+  [Block.OakFence]: {
+    id: Block.OakFence,
+    name: 'Oak Fence',
+    textures: uniform(Tile.Planks),
+    solid: true,
+    transparent: false,
+    renderType: 'fence',
+  },
 };
 
 /**
@@ -278,8 +371,23 @@ export function isTransparent(id: number): boolean {
   return BLOCKS[id as Block]?.transparent ?? true;
 }
 
-/** Opaque = participates in face-culling & ambient occlusion as a full blocker. */
+/**
+ * Opaque = a FULL OPAQUE CUBE: the thing that blocks light, occludes ambient occlusion and
+ * lets a neighbour skip drawing the face against it.
+ *
+ * The full-cube clause is what makes P5's shapes behave: a slab neither blocks skylight nor
+ * erases the face of the block beside it. That matches Minecraft (slabs, stairs and fences
+ * all have opacity 0) and it means client/world/Lighting.ts — which reads this same table —
+ * needed no changes at all.
+ */
 export function isOpaque(id: number): boolean {
+  const b = BLOCKS[id as Block];
+  if (!b) return false;
+  return b.solid && !b.transparent && (b.renderType ?? 'cube') === 'cube';
+}
+
+/** The texture is opaque, whatever the shape. Drives bucket choice, not culling. */
+export function isOpaqueMaterial(id: number): boolean {
   const b = BLOCKS[id as Block];
   return b ? b.solid && !b.transparent : false;
 }
@@ -302,10 +410,12 @@ export function isCross(id: number): boolean {
  * Flat numeric tables sent to the mesher worker once at init, so it never needs
  * the registry (with its strings) inside the worker.
  */
-export interface BlockTables {
-  opaque: Uint8Array; // 1 if opaque blocker
+export interface BlockTables extends ShapeTables {
+  opaque: Uint8Array; // 1 if a FULL opaque cube (light blocker / AO occluder / culls faces)
+  opaqueMaterial: Uint8Array; // 1 if the texture is opaque, whatever the shape
+  bucket: Uint8Array; // render bucket: 0 opaque, 1 transparent, 2 cutout, 3 emissive
   transparent: Uint8Array; // 1 if transparent (water/glass/air)
-  renderType: Uint8Array; // 0 cube, 1 cross
+  renderType: Uint8Array; // ShapeKind: 0 cube, 1 cross, 2 slab, 3 stairs, 4 fence
   emissive: Uint8Array; // 1 if full-bright light source
   /** block-light emission level (0..15); seeds the baked lighting flood-fill */
   emission: Uint8Array;
@@ -316,8 +426,20 @@ export interface BlockTables {
 
 export function buildBlockTables(): BlockTables {
   const n = MAX_BLOCK_ID + 1;
+  const kindById = new Uint8Array(n);
+  const connectsById = new Uint8Array(n);
+  for (let id = 0; id < n; id++) {
+    const b = BLOCKS[id as Block];
+    if (!b) continue;
+    kindById[id] = SHAPE_CODE[b.renderType ?? 'cube'];
+    // what a fence links to sideways; full opaque cubes are handled by the mesher
+    connectsById[id] = b.renderType === 'fence' ? 1 : 0;
+  }
   const tables: BlockTables = {
+    ...buildShapeTables(kindById, connectsById),
     opaque: new Uint8Array(n),
+    opaqueMaterial: new Uint8Array(n),
+    bucket: new Uint8Array(n),
     transparent: new Uint8Array(n),
     renderType: new Uint8Array(n),
     emissive: new Uint8Array(n),
@@ -329,9 +451,17 @@ export function buildBlockTables(): BlockTables {
   for (let id = 0; id < n; id++) {
     const b = BLOCKS[id as Block];
     if (!b) continue;
-    tables.opaque[id] = b.solid && !b.transparent ? 1 : 0;
+    tables.opaque[id] = isOpaque(id) ? 1 : 0;
+    tables.opaqueMaterial[id] = b.solid && !b.transparent ? 1 : 0;
     tables.transparent[id] = b.transparent ? 1 : 0;
-    tables.renderType[id] = b.renderType === 'cross' ? 1 : 0;
+    tables.renderType[id] = SHAPE_CODE[b.renderType ?? 'cube'];
+    tables.bucket[id] = b.emissive
+      ? Bucket.Emissive
+      : b.renderType === 'cross'
+        ? Bucket.Cutout
+        : b.transparent
+          ? Bucket.Transparent
+          : Bucket.Opaque;
     tables.emissive[id] = b.emissive ? 1 : 0;
     tables.emission[id] = b.light ?? 0;
     tables.tileTop[id] = b.textures.top;
@@ -340,3 +470,33 @@ export function buildBlockTables(): BlockTables {
   }
   return tables;
 }
+
+/**
+ * Per-block geometry kind (ShapeKind), as a flat array for the hot paths that must not do a
+ * string lookup. Built once at module load.
+ */
+export const SHAPE_KIND_BY_ID: Uint8Array = (() => {
+  const a = new Uint8Array(MAX_BLOCK_ID + 1);
+  for (let id = 0; id <= MAX_BLOCK_ID; id++) {
+    const b = BLOCKS[id as Block];
+    if (b) a[id] = SHAPE_CODE[b.renderType ?? 'cube'];
+  }
+  return a;
+})();
+
+/**
+ * Collision class: 0 never collides, 1 is a plain full cube, 2 needs its shape looked up.
+ *
+ * This is what keeps shaped collision free for everything that is not shaped: terrain is all
+ * class 1, so the added cost per cell probe is one Uint8Array load and one compare on an id
+ * that was already fetched — no state read, no call, no allocation.
+ */
+export const SHAPE_CLASS: Uint8Array = (() => {
+  const a = new Uint8Array(MAX_BLOCK_ID + 1);
+  for (let id = 0; id <= MAX_BLOCK_ID; id++) {
+    const b = BLOCKS[id as Block];
+    if (!b || !b.solid) continue;
+    a[id] = (b.renderType ?? 'cube') === 'cube' ? 1 : 2;
+  }
+  return a;
+})();

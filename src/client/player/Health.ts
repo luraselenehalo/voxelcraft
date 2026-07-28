@@ -5,7 +5,8 @@
 // main.ts only sees "you got hurt" / "you died".
 
 import type { Player } from './Player';
-import { Block, isSolid } from '../blocks/registry';
+import { Block } from '../blocks/registry';
+import { overlapsBlock } from '../../shared/physics';
 import {
   applyDamage,
   createHealth,
@@ -25,6 +26,7 @@ const MAX_CATCHUP_TICKS = 4;
 /** What the driver needs from the world; `World` satisfies it. */
 export interface HealthWorld {
   getBlock(x: number, y: number, z: number): number;
+  getState(x: number, y: number, z: number): number;
   hasChunkColumn(cx: number, cz: number): boolean;
 }
 
@@ -130,12 +132,22 @@ export class Health {
     const headInWater = eyeBlock === Block.Water;
     const inFluid = headInWater || feetBlock === Block.Water;
 
+    /**
+     * Buried = the head is really INSIDE something, which since P5 is no longer the same
+     * question as "is that block id solid". A top slab in the cell your eyes are in only
+     * fills its upper half: standing under one, `isSolid` said yes and suffocated you in
+     * open air. Test the actual geometry against a small box at eye level instead.
+     */
+    const eyeH = player.position.y + EYE_HEIGHT;
+    const headInSolid =
+      loaded &&
+      overlapsBlock(world, px, eyeY, pz, px + 0.4, eyeH - 0.05, pz + 0.4, px + 0.6, eyeH + 0.05, pz + 0.6);
+
     return {
       onGround: player.onGround,
       dy,
       headInWater,
-      // water and plants are not solid, so this is genuinely "buried"
-      headInSolid: loaded && isSolid(eyeBlock),
+      headInSolid,
       feetY: player.position.y,
       noFall: player.flying || player.noclip || inFluid || !loaded,
     };

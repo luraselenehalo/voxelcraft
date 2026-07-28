@@ -26,6 +26,9 @@ import { buildAtlas } from './mesh/TextureAtlas';
 import { Player, EYE_HEIGHT } from './player/Player';
 import { Controller } from './player/Controller';
 import { raycastVoxel, type RayHit } from './player/Raycaster';
+import { hasFullTopFace, selectionBoxesForKind } from '../shared/blockShapes';
+import { resolvePlacement, isShaped } from '../shared/placement';
+import { overlapsBlock, type BlockSource } from '../shared/physics';
 import { buildFirstPersonArm, buildTexturedArm, skinTextureFromDataURL } from './player/PlayerModel';
 import { buildHeldItem } from './player/HeldItem';
 import { Mining } from './player/Mining';
@@ -48,7 +51,7 @@ import { HealthHUD } from './ui/HealthHUD';
 import { DeathScreen } from './ui/DeathScreen';
 import { Health } from './player/Health';
 
-import { Block, BLOCKS, buildBlockTables, isSolid } from './blocks/registry';
+import { Block, BLOCKS, buildBlockTables, isSolid, SHAPE_KIND_BY_ID } from './blocks/registry';
 import { Hotbar } from './ui/Hotbar';
 import { DebugHUD } from './ui/DebugHUD';
 import { Inventory } from './ui/Inventory';
@@ -114,6 +117,10 @@ async function main(): Promise<void> {
   const chunks = new ChunkManager(world, generator, pool, engine.scene, atlas, save, tables);
 
   const player = new Player();
+  // what makes slabs and stairs walkable: without a step-up they are decoration you have
+  // to jump onto. Opt-in per body, so mobs (which auto-hop already) and item drops
+  // (which must not climb walls) are unaffected — see shared/physics.ts.
+  player.stepHeight = 0.55;
   const controller = new Controller(player, world, input);
   const entities = new EntityManager(engine.scene, world, generator, chunks);
   const candleLights = new CandleLights(engine.scene, world);
@@ -160,12 +167,44 @@ async function main(): Promise<void> {
   entities.seedAround(player.position);
 
   // --- block highlight box ---
+  // Outlines the block's REAL shape, so aiming at a slab does not draw a full cube around
+  // half a block of air. Geometry is cached per (id, state): the frame loop only rebuilds
+  // when the thing under the crosshair actually changes shape.
   const highlight = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(1.002, 1.002, 1.002)),
+    new THREE.BufferGeometry(),
     new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.5 }),
   );
   highlight.visible = false;
   engine.scene.add(highlight);
+  const outlineCache = new Map<number, THREE.BufferGeometry>();
+  let outlineKey = -1;
+
+  const outlineFor = (id: number, state: number): THREE.BufferGeometry => {
+    const key = (id << 8) | state;
+    let geo = outlineCache.get(key);
+    if (geo) return geo;
+    const boxes = selectionBoxesForKind(SHAPE_KIND_BY_ID[id] ?? 0, state);
+    const pts: number[] = [];
+    const E = 0.002; // nudge outward so the line is not co-planar with the surface
+    for (const b of boxes) {
+      const xs = [b.minX - E, b.maxX + E];
+      const ys = [b.minY - E, b.maxY + E];
+      const zs = [b.minZ - E, b.maxZ + E];
+      const c = (i: number, j: number, k: number): [number, number, number] => [xs[i]!, ys[j]!, zs[k]!];
+      const edges: [number[], number[]][] = [];
+      for (let a = 0; a < 2; a++)
+        for (let bb = 0; bb < 2; bb++) {
+          edges.push([c(0, a, bb), c(1, a, bb)]);
+          edges.push([c(a, 0, bb), c(a, 1, bb)]);
+          edges.push([c(a, bb, 0), c(a, bb, 1)]);
+        }
+      for (const [p0, p1] of edges) pts.push(...p0, ...p1);
+    }
+    geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    outlineCache.set(key, geo);
+    return geo;
+  };
 
   // --- crosshair (shown only while playing) ---
   const crosshair = document.createElement('div');
@@ -1094,17 +1133,20 @@ async function main(): Promise<void> {
     }
   };
 
-  const playerIntersects = (bx: number, by: number, bz: number): boolean => {
+  /**
+   * Would a block placed here overlap the player? Tests the block's REAL geometry, so you
+   * can lay a slab under your own feet (Minecraft lets you) while a full cube still cannot
+   * be placed inside you.
+   */
+  const placementBlocked = (bx: number, by: number, bz: number, id: number, state: number): boolean => {
     const hw = player.halfWidth;
-    return (
-      player.position.x - hw < bx + 1 &&
-      player.position.x + hw > bx &&
-      player.position.y < by + 1 &&
-      player.position.y + player.height > by &&
-      player.position.z - hw < bz + 1 &&
-      player.position.z + hw > bz
-    );
+    const p = player.position;
+    const probe: BlockSource = { getBlock: () => id, getState: () => state };
+    return overlapsBlock(probe, bx, by, bz, p.x - hw, p.y, p.z - hw, p.x + hw, p.y + player.height, p.z + hw);
   };
+
+  const playerIntersects = (bx: number, by: number, bz: number): boolean =>
+    placementBlocked(bx, by, bz, Block.Stone, 0);
 
   /** Single-player survival? (co-op has its own server-authoritative rules.) */
   const survivalLocal = (): boolean => !net && save.getSettings().gamemode === 'survival';
@@ -1228,9 +1270,21 @@ async function main(): Promise<void> {
     const y = currentHit.y + currentHit.ny;
     const z = currentHit.z + currentHit.nz;
     if (y < 0 || y >= WORLD_HEIGHT) return;
-    if (isSolid(world.getBlock(x, y, z))) return;
     if (net) {
+      // co-op still places at hit+normal, so it keeps the simple "is it free" guard here.
+      // Single-player must NOT: resolvePlacement can legitimately return the cell that is
+      // already occupied — that is exactly how two slabs merge into a full block.
+      if (isSolid(world.getBlock(x, y, z))) return;
       if (net.ghost) return; // ghosts can't build
+      // Shaped blocks are single-player only for now: shared/protocol.ts's place/blockSet
+      // carry no state field and ServerWorld stores bare ids, so a stair would arrive
+      // facing north on every other client AND collide differently on the server than on
+      // the placer's screen — which the P0 anti-cheat then reads as a movement violation.
+      const wanted = net.role === 'host' ? hotbar.selected : BARRICADE_BLOCK;
+      if (isShaped(wanted)) {
+        chat.addMessage('Shaped blocks are single-player only for now.');
+        return;
+      }
       if (net.role === 'host') {
         // host = creative: place the selected hotbar block, unlimited
         const sel = hotbar.selected;
@@ -1251,20 +1305,49 @@ async function main(): Promise<void> {
     const held = survival ? survivalInv.slots[survivalInv.selected] : null;
     const block = survival ? blockForItem(held?.item ?? 0) : hotbar.selected;
     if (block === null || block === Block.Air) return; // empty hand
-    if (BLOCKS[block]?.solid && playerIntersects(x, y, z)) return;
+
+    // Orientation, half, and the slab-merge rule all live in shared/placement.ts — the
+    // target cell is NOT simply hit+normal any more (a second slab merges into the cell
+    // that already holds the first one).
+    const spot = resolvePlacement(
+      (qx, qy, qz) => world.getBlock(qx, qy, qz),
+      (qx, qy, qz) => world.getState(qx, qy, qz),
+      block,
+      {
+        hitX: currentHit.x,
+        hitY: currentHit.y,
+        hitZ: currentHit.z,
+        nx: currentHit.nx,
+        ny: currentHit.ny,
+        nz: currentHit.nz,
+        hy: currentHit.hy,
+        yaw: player.yaw,
+      },
+    );
+    if (!spot) return;
+    if (spot.y < 0 || spot.y >= WORLD_HEIGHT) return;
+    if (BLOCKS[spot.id as Block]?.solid && placementBlocked(spot.x, spot.y, spot.z, spot.id, spot.state)) return;
     // torches and plants cannot hang in mid-air (a floating torch would light a cave
-    // from across the room); Minecraft requires something solid underneath
-    if (needsSupport(block) && !isSolid(world.getBlock(x, y - 1, z))) return;
-    const prev = world.getBlock(x, y, z);
-    if (!world.setBlock(x, y, z, block)) return;
+    // from across the room); Minecraft requires a full flat surface underneath — "solid"
+    // is no longer enough, since a bottom slab is solid but its surface is half a block
+    // down, which would leave the torch visibly floating
+    if (needsSupport(spot.id)) {
+      const belowId = world.getBlock(spot.x, spot.y - 1, spot.z);
+      const belowState = world.getState(spot.x, spot.y - 1, spot.z);
+      if (!isSolid(belowId) || !hasFullTopFace(SHAPE_KIND_BY_ID[belowId] ?? 0, belowState)) return;
+    }
+    const prev = world.getBlock(spot.x, spot.y, spot.z);
+    if (!world.setBlock(spot.x, spot.y, spot.z, spot.id, spot.state)) return;
     if (survival) {
       consumeSelected(survivalInv);
       syncSurvivalHotbar();
       persistInventory();
     }
-    save.recordEdit(x, y, z, block);
-    chunks.markDirty(world.affectedChunks(x, y, z));
-    chunks.notifyEdit(x, y, z, prev, block);
+    // the state MUST reach both the save and the chunk, or an oriented block looks right
+    // until you reload and then comes back facing north
+    save.recordEdit(spot.x, spot.y, spot.z, spot.id, spot.state);
+    chunks.markDirty(world.affectedChunks(spot.x, spot.y, spot.z));
+    chunks.notifyEdit(spot.x, spot.y, spot.z, prev, spot.id);
     audio.place();
   };
 
@@ -1646,7 +1729,15 @@ async function main(): Promise<void> {
       // raycast from the player's eye along the look dir (correct in every view mode)
       currentHit = raycastVoxel(world, eye, dir, REACH);
       highlight.visible = !!currentHit;
-      if (currentHit) highlight.position.set(currentHit.x + 0.5, currentHit.y + 0.5, currentHit.z + 0.5);
+      if (currentHit) {
+        const hid = world.getBlock(currentHit.x, currentHit.y, currentHit.z);
+        const key = (hid << 8) | currentHit.state;
+        if (key !== outlineKey) {
+          outlineKey = key;
+          highlight.geometry = outlineFor(hid, currentHit.state);
+        }
+        highlight.position.set(currentHit.x, currentHit.y, currentHit.z);
+      }
     } else {
       highlight.visible = false;
       currentHit = null;

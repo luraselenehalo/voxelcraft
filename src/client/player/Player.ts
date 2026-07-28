@@ -22,6 +22,12 @@ export class Player {
   /** ghost spectator: fly with no collision (passes through walls); set while dead in co-op */
   noclip = false;
 
+  /**
+   * How high we walk up without jumping (shared/physics.ts). Only the player has one:
+   * mobs auto-hop in mobAI and item drops must not learn to climb. Set in main.ts.
+   */
+  stepHeight = 0;
+
   /** hotbar selection (block id) */
   selected: Block = Block.Grass;
 

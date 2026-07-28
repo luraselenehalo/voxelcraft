@@ -43,6 +43,9 @@ export class Chunk {
     return this.voxels[localIndex(x, y, z)]!;
   }
 
+  /** how many cells currently hold a non-zero state; frees `states` when it hits 0 */
+  private stateCount = 0;
+
   /** State bits at a local coord. 0 when this chunk has no state array yet. */
   getState(x: number, y: number, z: number): number {
     return this.states ? this.states[localIndex(x, y, z)]! : 0;
@@ -58,7 +61,19 @@ export class Chunk {
     this.voxels[i] = id;
     // only pay for the state plane once something in this chunk is actually stateful
     if (state !== 0 && !this.states) this.states = new Uint8Array(CHUNK_VOLUME);
-    if (this.states) this.states[i] = state;
+    if (this.states) {
+      this.states[i] = state;
+      if (prevState === 0 && state !== 0) this.stateCount++;
+      else if (prevState !== 0 && state === 0) this.stateCount--;
+      /**
+       * Hand the plane back when the last stateful block leaves. Without this, ONE top slab
+       * placed and then mined would leave the plane allocated for good — and because
+       * ChunkManager.needsStateVolume scans the 27 chunks around a target, that one ghost
+       * plane taxes its whole neighbourhood with a 5,832-byte build and transfer on every
+       * single re-mesh, forever, with nothing on screen to explain it.
+       */
+      if (this.stateCount === 0) this.states = null;
+    }
     this.dirty = true;
   }
 
@@ -69,6 +84,7 @@ export class Chunk {
     for (let i = 0; i < data.length; i++) if (data[i] !== 0) count++;
     this.nonAir = count;
     this.states = null; // generated terrain is stateless
+    this.stateCount = 0;
     this.dirty = true;
   }
 

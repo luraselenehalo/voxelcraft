@@ -3,7 +3,13 @@ import { BLOCKS, Block } from '../blocks/registry';
 import { blockForItem, Item, isDamageable, maxDamage, type ItemId, type ItemStack } from '../../shared/items';
 import { TOOL_CLASSES, TOOL_MATERIALS_ORDER, toolFromItem } from '../../shared/tools';
 
-/** Crop a block's representative tile from the atlas canvas into a slot icon. */
+/**
+ * Crop a block's representative tile from the atlas canvas into a slot icon.
+ *
+ * Shaped blocks reuse their parent material's tile, so an Oak Slab drawn the plain way is
+ * PIXEL-IDENTICAL to Planks in the inventory, the hotbar and on the carried cursor. Drawing
+ * the silhouette instead costs one switch here and no atlas tiles at all.
+ */
 export function drawBlockIcon(canvas: HTMLCanvasElement, atlas: AtlasResult, block: Block): void {
   const ctx = canvas.getContext('2d')!;
   ctx.imageSmoothingEnabled = false;
@@ -14,7 +20,39 @@ export function drawBlockIcon(canvas: HTMLCanvasElement, atlas: AtlasResult, blo
   const tile = def.textures.side;
   const sx = (tile % atlas.info.cols) * atlas.tilePx;
   const sy = Math.floor(tile / atlas.info.cols) * atlas.tilePx;
-  ctx.drawImage(atlas.canvas, sx, sy, atlas.tilePx, atlas.tilePx, 0, 0, canvas.width, canvas.height);
+  const W = canvas.width;
+  const H = canvas.height;
+  const px = atlas.tilePx;
+  const part = (u0: number, v0: number, u1: number, v1: number): void => {
+    ctx.drawImage(
+      atlas.canvas,
+      sx + u0 * px,
+      sy + v0 * px,
+      (u1 - u0) * px,
+      (v1 - v0) * px,
+      u0 * W,
+      v0 * H,
+      (u1 - u0) * W,
+      (v1 - v0) * H,
+    );
+  };
+
+  switch (def.renderType) {
+    case 'slab':
+      part(0, 0.5, 1, 1);
+      return;
+    case 'stairs':
+      part(0, 0.5, 1, 1); // the base
+      part(0.5, 0, 1, 0.5); // the step
+      return;
+    case 'fence':
+      part(0.35, 0, 0.65, 1); // post
+      part(0, 0.25, 1, 0.4); // rails
+      part(0, 0.6, 1, 0.75);
+      return;
+    default:
+      ctx.drawImage(atlas.canvas, sx, sy, px, px, 0, 0, W, H);
+  }
 }
 
 export function makeIcon(atlas: AtlasResult, block: Block, sizePx = 32): HTMLCanvasElement {

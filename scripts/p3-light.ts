@@ -48,8 +48,11 @@ function main(): void {
   check(BLOCKS[Block.Torch]?.light === 14, 'torch light is 14 (Minecraft)');
   check(hardnessOf(Block.Torch) === 0, 'torches break instantly');
   check(BLOCKS[Block.CoalOre]?.name === 'Coal Ore' && hardnessOf(Block.CoalOre) === 3, 'coal ore exists and is hard');
-  // MAX_BLOCK_ID is computed — a hand-written value silently under-sizes the worker tables
-  check(MAX_BLOCK_ID === Block.CoalOre, `MAX_BLOCK_ID tracks the highest block (${MAX_BLOCK_ID})`);
+  // MAX_BLOCK_ID is computed — a hand-written value silently under-sizes the worker tables.
+  // Derive the expectation the same way rather than naming today's last block, or this
+  // assertion fails on every phase that adds one and stops meaning anything.
+  const highest = Math.max(...Object.keys(BLOCKS).map(Number).filter(Number.isFinite));
+  check(MAX_BLOCK_ID === highest, `MAX_BLOCK_ID tracks the highest block (${MAX_BLOCK_ID})`);
   const tables = buildBlockTables();
   check(tables.emission.length === MAX_BLOCK_ID + 1, 'the worker tables are sized for every block');
   check(tables.emission[Block.Torch] === 14, 'the torch emission reaches the mesher table');

@@ -44,7 +44,9 @@ export function buildHeldItem(atlas: AtlasResult, block: Block): THREE.Object3D 
     return mesh;
   }
 
-  const geo = new THREE.BoxGeometry(1, 1, 1);
+  // a slab in hand reads as a slab; the rest keep the cube (a stair or a fence carved into
+  // the viewmodel is a lot of geometry for something you see edge-on)
+  const geo = def.renderType === 'slab' ? new THREE.BoxGeometry(1, 0.5, 1) : new THREE.BoxGeometry(1, 1, 1);
   const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
   // BoxGeometry face order: +X, -X, +Y, -Y, +Z, -Z
   const faceTile = [def.textures.side, def.textures.side, def.textures.top, def.textures.bottom, def.textures.side, def.textures.side];
